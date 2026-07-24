@@ -1,0 +1,60 @@
+# CI for the lark-forsaken-mail Go module (Requirements 14.6, 15.6).
+#
+# Runs build, static analysis, and the race-enabled test suite on every push
+# to and pull request against the default branch (main).
+#
+# Why the reference project is NOT built or tested here:
+#   tg_forsaken_mail_go/ is a read-only reference project that carries its OWN
+#   go.mod (module "go-version-rewrite"), which makes it a SEPARATE Go module
+#   nested inside this repository. Go's "./..." wildcard never descends into a
+#   nested module, so `go build/vet/test ./...` run from the repo root operate
+#   ONLY on this module ("lark-forsaken-mail"); the reference project is never
+#   compiled or tested. No explicit package/path filter is therefore required.
+#   (It is also untracked by this repo, so the checkout step omits it entirely.)
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+# Least-privilege: the build only needs to read repository contents.
+permissions:
+  contents: read
+
+# Supersede older in-progress runs on the same ref when new commits arrive.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build / vet / test -race
+    # Linux runner: `-race` needs cgo, and ubuntu-latest ships gcc, so the
+    # race detector compiles and runs without any extra setup.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        # Pinned to match go.mod (`go 1.25.0`) and the Dockerfile
+        # (`FROM golang:1.25.0`). setup-go@v5 also enables the Go build and
+        # module cache by default (keyed on go.sum), so no separate cache
+        # step is needed.
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (with race detector)
+        # `-race` requires cgo; ubuntu-latest provides gcc so this is enabled.
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race ./...

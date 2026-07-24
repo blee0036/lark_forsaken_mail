@@ -1,0 +1,8 @@
+# Read-only reference project (excluded from build context and CI)
+tg_forsaken_mail_go/
+
+# Version control metadata
+.git
+
+# Documentation
+*.md

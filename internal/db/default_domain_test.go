@@ -1,0 +1,329 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"math/rand"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// seqGenerator returns a random-name generator that yields the given labels in
+// order and repeats the last one thereafter. It is safe for concurrent use so
+// it can be injected into DB.randName for deterministic tests, including forcing
+// a domain_user collision on the first label.
+func seqGenerator(labels ...string) func() string {
+	var mu sync.Mutex
+	i := 0
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		s := labels[i]
+		if i < len(labels)-1 {
+			i++
+		}
+		return s
+	}
+}
+
+// defaultDomainOf reads the user's default_domain row directly.
+func defaultDomainOf(t *testing.T, d *DB, larkID string) (string, bool) {
+	t.Helper()
+	var dom string
+	err := d.db.QueryRow(`SELECT domain FROM default_domain WHERE lark_id = ?`, larkID).Scan(&dom)
+	if err == sql.ErrNoRows {
+		return "", false
+	}
+	if err != nil {
+		t.Fatalf("query default_domain for %s: %v", larkID, err)
+	}
+	return dom, true
+}
+
+// countDefaultDomainForUser returns how many default_domain rows exist for a user
+// (must always be 0 or 1 per requirement 3.5 / 16.10).
+func countDefaultDomainForUser(t *testing.T, d *DB, larkID string) int {
+	t.Helper()
+	var n int
+	if err := d.db.QueryRow(`SELECT COUNT(*) FROM default_domain WHERE lark_id = ?`, larkID).Scan(&n); err != nil {
+		t.Fatalf("count default_domain for %s: %v", larkID, err)
+	}
+	return n
+}
+
+func TestBindDefaultDomainTxRoutableAndIdempotent(t *testing.T) {
+	d := newTestDB(t)
+	ctx := context.Background()
+	const (
+		larkID     = "ou_quickstart"
+		mailDomain = "example.com"
+	)
+
+	got, err := d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+	if err != nil {
+		t.Fatalf("first BindDefaultDomainTx: %v", err)
+	}
+	// The generated domain must be a subdomain of mailDomain.
+	if !strings.HasSuffix(got, "."+mailDomain) || got == "."+mailDomain {
+		t.Fatalf("bound domain %q is not a <label>.%s subdomain", got, mailDomain)
+	}
+
+	// It must be routable: SelectByDomain resolves it back to the owner.
+	owner, found, err := d.SelectByDomain(ctx, got)
+	if err != nil || !found {
+		t.Fatalf("SelectByDomain(%q): found=%v err=%v", got, found, err)
+	}
+	if owner != larkID {
+		t.Errorf("routing owner = %q, want %q", owner, larkID)
+	}
+
+	// A second call is idempotent: same domain, no new rows.
+	got2, err := d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+	if err != nil {
+		t.Fatalf("second BindDefaultDomainTx: %v", err)
+	}
+	if got2 != got {
+		t.Errorf("idempotent bind returned %q, want %q", got2, got)
+	}
+	if n := countRows(t, d, "default_domain"); n != 1 {
+		t.Errorf("default_domain count = %d, want 1", n)
+	}
+	if n := countRows(t, d, "domain_user"); n != 1 {
+		t.Errorf("domain_user count = %d, want 1", n)
+	}
+}
+
+// TestBindDefaultDomainTxConcurrentSameUser is the correctness-critical test:
+// many goroutines racing on the same user must all receive the identical domain,
+// and the database must end with exactly one default_domain row and one
+// domain_user row for that user — no leftover random domains from race losers
+// (requirement 3.5). A shared *DB (connection pool) is used so BEGIN IMMEDIATE
+// contention is real.
+func TestBindDefaultDomainTxConcurrentSameUser(t *testing.T) {
+	d := newTestDB(t)
+	ctx := context.Background()
+	const (
+		larkID     = "ou_race"
+		mailDomain = "example.com"
+		n          = 40
+	)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]string, n)
+	errs := make([]error, n)
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start // fire together for maximum contention
+			results[idx], errs[idx] = d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	first := ""
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d: BindDefaultDomainTx: %v", i, errs[i])
+		}
+		if first == "" {
+			first = results[i]
+		} else if results[i] != first {
+			t.Fatalf("goroutine %d returned %q, want the shared domain %q", i, results[i], first)
+		}
+	}
+	if first == "" {
+		t.Fatal("no domain returned")
+	}
+
+	// Exactly one default_domain row and one domain_user row for the user:
+	// losers must have rolled back their speculative random domain_user inserts.
+	if got := countDefaultDomainForUser(t, d, larkID); got != 1 {
+		t.Errorf("default_domain rows for user = %d, want 1", got)
+	}
+	if got := countRows(t, d, "default_domain"); got != 1 {
+		t.Errorf("default_domain total rows = %d, want 1", got)
+	}
+	doms, err := d.SelectUserDomains(ctx, larkID)
+	if err != nil {
+		t.Fatalf("SelectUserDomains: %v", err)
+	}
+	if len(doms) != 1 {
+		t.Errorf("domain_user rows for user = %v (len %d), want exactly 1 (no leftover loser domains)", doms, len(doms))
+	}
+	if len(doms) == 1 && doms[0] != first {
+		t.Errorf("the single bound domain %q != returned default %q", doms[0], first)
+	}
+	// The winning default must equal what callers observed.
+	if dom, ok := defaultDomainOf(t, d, larkID); !ok || dom != first {
+		t.Errorf("stored default = (%q,%v), want (%q,true)", dom, ok, first)
+	}
+}
+
+// TestBindDefaultDomainTxSelfHeal verifies the FK cascade self-heal path
+// (requirements 3.4, 3.5): after the default domain is unbound (DeleteDomainOwned
+// cascades to default_domain), the next call generates a fresh routable domain.
+func TestBindDefaultDomainTxSelfHeal(t *testing.T) {
+	d := newTestDB(t)
+	ctx := context.Background()
+	const (
+		larkID     = "ou_heal"
+		mailDomain = "example.com"
+	)
+	d.randName = seqGenerator("first", "second")
+
+	first, err := d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+	if err != nil {
+		t.Fatalf("first bind: %v", err)
+	}
+	if first != "first."+mailDomain {
+		t.Fatalf("first bind = %q, want first.%s", first, mailDomain)
+	}
+
+	// Unbind the default domain; the FK ON DELETE CASCADE must clear
+	// default_domain so the next bind sees no default.
+	deleted, err := d.DeleteDomainOwned(ctx, first, larkID)
+	if err != nil || !deleted {
+		t.Fatalf("DeleteDomainOwned(%q): deleted=%v err=%v", first, deleted, err)
+	}
+	if got := countDefaultDomainForUser(t, d, larkID); got != 0 {
+		t.Fatalf("default_domain rows for user after unbind = %d, want 0 (cascade did not fire)", got)
+	}
+
+	// Re-binding generates a NEW routable domain.
+	second, err := d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+	if err != nil {
+		t.Fatalf("second bind: %v", err)
+	}
+	if second == first {
+		t.Errorf("self-heal returned the same domain %q; want a freshly generated one", second)
+	}
+	if second != "second."+mailDomain {
+		t.Errorf("second bind = %q, want second.%s", second, mailDomain)
+	}
+	if got := countDefaultDomainForUser(t, d, larkID); got != 1 {
+		t.Errorf("default_domain rows for user = %d, want 1", got)
+	}
+}
+
+// TestBindDefaultDomainTxRegeneratesOnCollision forces the domain_user
+// regenerate path: the first generated label is already bound (to another user),
+// so the bind must skip it and use the next label — without disturbing the
+// pre-existing binding (requirement 3.5 "regenerate name on conflict").
+func TestBindDefaultDomainTxRegeneratesOnCollision(t *testing.T) {
+	d := newTestDB(t)
+	ctx := context.Background()
+	const mailDomain = "example.com"
+
+	// Pre-bind "taken.example.com" to a different user.
+	if err := d.InsertDomain(ctx, "taken."+mailDomain, "ou_other"); err != nil {
+		t.Fatalf("seed taken domain: %v", err)
+	}
+
+	// The generator offers the taken label first, then a free one.
+	d.randName = seqGenerator("taken", "free")
+
+	got, err := d.BindDefaultDomainTx(ctx, "ou_me", mailDomain)
+	if err != nil {
+		t.Fatalf("BindDefaultDomainTx: %v", err)
+	}
+	if got != "free."+mailDomain {
+		t.Fatalf("bound %q, want free.%s (should have regenerated past the taken label)", got, mailDomain)
+	}
+
+	// The pre-existing binding must be untouched.
+	owner, found, err := d.SelectByDomain(ctx, "taken."+mailDomain)
+	if err != nil || !found {
+		t.Fatalf("SelectByDomain(taken): found=%v err=%v", found, err)
+	}
+	if owner != "ou_other" {
+		t.Errorf("taken.%s owner = %q, want ou_other", mailDomain, owner)
+	}
+	if got := countDefaultDomainForUser(t, d, "ou_me"); got != 1 {
+		t.Errorf("default_domain rows for ou_me = %d, want 1", got)
+	}
+	// ou_other must have no default domain (only a plain domain binding).
+	if got := countDefaultDomainForUser(t, d, "ou_other"); got != 0 {
+		t.Errorf("default_domain rows for ou_other = %d, want 0", got)
+	}
+}
+
+// TestBindDefaultDomainTxDistinctUsers confirms different users each get their
+// own single default domain.
+func TestBindDefaultDomainTxDistinctUsers(t *testing.T) {
+	d := newTestDB(t)
+	ctx := context.Background()
+	const mailDomain = "example.com"
+
+	a, err := d.BindDefaultDomainTx(ctx, "ou_a", mailDomain)
+	if err != nil {
+		t.Fatalf("bind ou_a: %v", err)
+	}
+	b, err := d.BindDefaultDomainTx(ctx, "ou_b", mailDomain)
+	if err != nil {
+		t.Fatalf("bind ou_b: %v", err)
+	}
+	if a == b {
+		t.Errorf("distinct users shared a default domain %q", a)
+	}
+	if got := countRows(t, d, "default_domain"); got != 2 {
+		t.Errorf("default_domain count = %d, want 2", got)
+	}
+}
+
+// TestBindDefaultDomainTxConcurrentProperty generalizes the concurrency
+// guarantee across randomized fan-out sizes: for every shape, all concurrent
+// callers for one user return the same domain and exactly one row remains in
+// each table for that user (requirement 3.5).
+func TestBindDefaultDomainTxConcurrentProperty(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	const mailDomain = "example.com"
+
+	for iter := 0; iter < 12; iter++ {
+		d := newTestDB(t)
+		ctx := context.Background()
+		larkID := "ou_p"
+		n := 4 + rng.Intn(21) // 4..24 concurrent callers
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		results := make([]string, n)
+		errs := make([]error, n)
+		wg.Add(n)
+		for i := 0; i < n; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx], errs[idx] = d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		first := ""
+		for i := 0; i < n; i++ {
+			if errs[i] != nil {
+				t.Fatalf("iter %d goroutine %d: %v", iter, i, errs[i])
+			}
+			if first == "" {
+				first = results[i]
+			} else if results[i] != first {
+				t.Fatalf("iter %d: goroutine %d returned %q, want %q", iter, i, results[i], first)
+			}
+		}
+		if got := countDefaultDomainForUser(t, d, larkID); got != 1 {
+			t.Fatalf("iter %d: default_domain rows for user = %d, want 1", iter, got)
+		}
+		doms, err := d.SelectUserDomains(ctx, larkID)
+		if err != nil {
+			t.Fatalf("iter %d: SelectUserDomains: %v", iter, err)
+		}
+		if len(doms) != 1 {
+			t.Fatalf("iter %d: domain_user rows for user = %d, want 1 (no leftover loser domains)", iter, len(doms))
+		}
+		_ = d.Close()
+	}
+}

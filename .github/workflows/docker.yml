@@ -1,0 +1,101 @@
+# Release workflow: publish the lark-forsaken-mail container image (Requirement 14.6).
+#
+# Builds a MULTI-ARCHITECTURE image (linux/amd64 + linux/arm64) from the
+# repo-root Dockerfile (task 16.1) and pushes it to the GitHub Container
+# Registry (ghcr.io) on every pushed version tag, plus on manual dispatch.
+# The push/PR half of Requirement 14.6 (build / vet / test -race) lives in
+# ci.yml; this workflow is only the "on tag -> multi-arch image" half.
+#
+# Why ghcr.io + the built-in GITHUB_TOKEN (instead of Docker Hub):
+#   ghcr accepts the automatically provisioned GITHUB_TOKEN for pushes, so the
+#   repository needs ZERO manually configured registry secrets. The `permissions`
+#   block below grants that token `packages: write` (to publish) plus
+#   `contents: read` (for checkout); nothing else is needed to authenticate.
+#
+# Why QEMU + Buildx:
+#   The runner is amd64. docker/setup-qemu-action registers binfmt handlers so
+#   Buildx can cross-build the arm64 variant under emulation, and
+#   docker/build-push-action then emits ONE multi-arch manifest list per tag.
+#
+# Build-context note:
+#   `context: .` + `file: ./Dockerfile` reuse the exact image from task 16.1.
+#   The read-only reference project (tg_forsaken_mail_go/), .git, and *.md are
+#   excluded by .dockerignore, so only this module is sent to the builder.
+
+name: Publish image
+
+on:
+  # Version tags like v1.2.3 -> a released multi-arch image.
+  push:
+    tags:
+      - 'v*'
+  # Manual escape hatch: re-run a release, or build from a chosen tag/branch
+  # via the Actions UI.
+  workflow_dispatch:
+
+# Least-privilege: read the repo for checkout, write packages to push to ghcr.
+permissions:
+  contents: read
+  packages: write
+
+# Serialize publishes for the same ref. Unlike CI, do NOT cancel an in-progress
+# run: interrupting a partial push could leave a half-published manifest list.
+concurrency:
+  group: publish-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    name: build multi-arch image / push to ghcr
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        # Registers binfmt emulators so the arm64 image builds on the amd64 runner.
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        # The buildx driver is required for multi-platform builds and gha caching.
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          # metadata-action lowercases the image name, so a mixed-case owner
+          # (github.repository = Owner/Repo) still yields a valid image ref.
+          images: ghcr.io/${{ github.repository }}
+          # `latest` is controlled solely by the explicit type=raw line below,
+          # so disable the automatic latest flavor (single source of truth).
+          flavor: latest=false
+          tags: |
+            # Clean semver derived from the git tag: v1.2.3 -> 1.2.3 and 1.2
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            # `latest` only for tag builds (never for a manual branch run).
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+            # Fallback so a manual run from a non-tag ref still gets a unique tag
+            # (avoids build-push-action failing with no tag to push).
+            type=sha,enable=${{ github.ref_type != 'tag' }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Reuse layers across runs via the GitHub Actions cache backend.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

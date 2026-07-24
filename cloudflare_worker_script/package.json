@@ -1,0 +1,10 @@
+{
+  "name": "lark-forsaken-mail-worker",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Tests for the optional mail-view Cloudflare Worker (mail-html.js).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

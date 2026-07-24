@@ -1,0 +1,24 @@
+{
+  "platform": "feishu",
+  "default_lang": "zh",
+  "data_dir": "",
+  "mailin": {
+    "host": "0.0.0.0",
+    "port": 25
+  },
+  "mail_domain": "example.com",
+  "max_message_bytes": 26214400,
+  "max_attachment_bytes": 20971520,
+  "max_attachments": 20,
+  "max_card_bytes": 30000,
+  "smtp_read_timeout_seconds": 60,
+  "smtp_write_timeout_seconds": 60,
+  "max_recipients": 100,
+  "app_id": "cli_your_app_id_here",
+  "app_secret": "your_app_secret_here",
+  "verification_token": "your_verification_token_here",
+  "encrypt_key": "your_encrypt_key_here",
+  "admin_open_id": "ou_your_admin_open_id_here",
+  "upload_url": "",
+  "upload_token": ""
+}

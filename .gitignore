@@ -1,0 +1,12 @@
+# Build outputs
+bot
+bot.exe
+
+# Runtime data directory (SQLite DB + WAL/SHM live here)
+data/
+
+# Local runtime configuration (mounted at deploy time)
+config.json
+
+tg_forsaken_mail_go/
+.kiro
