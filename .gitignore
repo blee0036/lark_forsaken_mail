@@ -1,6 +1,6 @@
 # Build outputs
-bot
-bot.exe
+/bot
+/bot.exe
 
 # Runtime data directory (SQLite DB + WAL/SHM live here)
 data/
