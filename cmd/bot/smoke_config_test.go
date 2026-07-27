@@ -44,6 +44,16 @@ func TestShippedConfigSimpleLoads(t *testing.T) {
 	if cfg.MailDomain == "" {
 		t.Error("mail_domain must normalize to a non-empty value")
 	}
+	// The shipped sample must demonstrate the two roles as distinct values:
+	// mail_domain is the MX target / SMTP greeting host, default_mail_domain the
+	// parent domain quick-start allocates under.
+	if cfg.DefaultMailDomain == "" {
+		t.Error("default_mail_domain must normalize to a non-empty value")
+	}
+	if cfg.DefaultMailDomain == cfg.MailDomain {
+		t.Errorf("shipped sample has default_mail_domain == mail_domain (%q); it should show the two as separate domains",
+			cfg.MailDomain)
+	}
 
 	// The DB path must resolve under the (temp) data dir, mirroring how the
 	// container writes /data/mail.db to prove the DATA_DIR volume wiring.

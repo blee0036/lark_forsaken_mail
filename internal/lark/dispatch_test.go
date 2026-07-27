@@ -230,8 +230,13 @@ func TestOnBotMenu_QuickStartBindsDefault(t *testing.T) {
 	if len(domains) != 1 {
 		t.Fatalf("quick start bound %d domains, want 1", len(domains))
 	}
-	if !strings.HasSuffix(domains[0], "."+b.cfg.MailDomain) {
-		t.Errorf("quick start domain %q is not a subdomain of %q", domains[0], b.cfg.MailDomain)
+	// Quick start allocates under default_mail_domain (the allocation parent),
+	// never under mail_domain (which is the MX target / SMTP greeting host only).
+	if !strings.HasSuffix(domains[0], "."+b.cfg.DefaultMailDomain) {
+		t.Errorf("quick start domain %q is not a subdomain of default_mail_domain %q", domains[0], b.cfg.DefaultMailDomain)
+	}
+	if strings.HasSuffix(domains[0], "."+b.cfg.MailDomain) {
+		t.Errorf("quick start domain %q was allocated under mail_domain %q; mail_domain must never be used for allocation", domains[0], b.cfg.MailDomain)
 	}
 	if rec.count() == 0 {
 		t.Error("quick start sent no confirmation")

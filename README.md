@@ -15,7 +15,7 @@
 - [两平台应用创建与配置](#两平台应用创建与配置)
 - [机器人菜单与 event_key 映射表](#机器人菜单与-event_key-映射表)
 - [精确最小权限清单](#精确最小权限清单)
-- [单一 DNS 模型](#单一-dns-模型)
+- [DNS 模型：`mail_domain` 与 `default_mail_domain` 的分工](#dns-模型mail_domain-与-default_mail_domain-的分工)
 - [config.json 字段说明](#configjson-字段说明)
 - [运行（Docker）](#运行docker)
 - [交互一览](#交互一览)
@@ -98,7 +98,7 @@
 
 | 菜单条目 | `event_key` | 触发动作 |
 | --- | --- | --- |
-| 快速开始 | `quick_start` | 为用户创建（或幂等返回）一个 `<随机名>.<mail_domain>` 默认可路由域名，回执绑定信息与 MX 指向 |
+| 快速开始 | `quick_start` | 为用户创建（或幂等返回）一个 `<随机名>.<default_mail_domain>` 默认可路由域名，回执绑定信息与 MX 指向（`mail_domain`）|
 | 我的域名 | `my_domains` | 打开分页的域名列表卡片（含「新增域名」表单入口、逐条「解绑」）|
 | 屏蔽管理 | `block_mgmt` | 打开屏蔽管理分类菜单（被屏蔽的发件域名 / 发件人 / 收件人）|
 | 帮助 | `help` | 打开分类帮助卡片 |
@@ -127,36 +127,42 @@
 
 ---
 
-## 单一 DNS 模型
+## DNS 模型：`mail_domain` 与 `default_mail_domain` 的分工
 
-本服务采用**单一 DNS 模型**：配置里的 `mail_domain` **既是 SMTP 主机名，又是所有 MX 记录的 target**。
+两个域名配置项**职责完全分离**，不要混用：
 
-假设 `mail_domain = mail.example.com`，服务器公网 IP 为 `203.0.113.10`，用户自定义域为 `alice.com`：
+| 配置项 | 示例值 | 唯一职责 |
+| --- | --- | --- |
+| `mail_domain` | `mx.example.com` | **邮件主机名 / MX target**。只出现在两处：给用户的「请把 MX 指向这里」提示，以及 SMTP 问候（EHLO）主机名。**永不用于分配** |
+| `default_mail_domain` | `example.com` | **分配用父域名**。「快速开始」在它下面生成 `<随机名>.example.com` 并绑定给用户。**不作为 MX target 提示** |
+
+假设 `mail_domain = mx.example.com`、`default_mail_domain = example.com`，服务器公网 IP 为 `203.0.113.10`，用户自定义域为 `alice.com`：
 
 | 记录 | 示例 | 作用 |
 | --- | --- | --- |
-| `A` / `AAAA`（`mail_domain`） | `mail.example.com.  A  203.0.113.10` | 让 `mail_domain` 解析到本服务器 IP；该主机名同时就是下面所有 MX 的 target |
-| 自定义用户域 `MX` | `alice.com.  MX  10 mail.example.com.` | 把用户自有域名的收信指向本服务 |
-| 通配 `MX` | `*.mail.example.com.  MX  10 mail.example.com.` | 让「快速开始」生成的 `<随机名>.mail.example.com` 也能收信 |
+| `A` / `AAAA`（`mail_domain`） | `mx.example.com.  A  203.0.113.10` | 让邮件主机名解析到本服务器 IP；该主机名就是下面所有 MX 的 target |
+| 通配 `MX`（`default_mail_domain`） | `*.example.com.  MX  10 mx.example.com.` | 让「快速开始」分配出的 `<随机名>.example.com` 能收信——由**服务运营方**一次配好，用户无需操作 |
+| 自定义用户域 `MX` | `alice.com.  MX  10 mx.example.com.` | 用户把自有域名的收信指向本服务（提示里给出的 target 就是 `mail_domain`）|
 
 要点：
 
-- `mail_domain` 自身的 `A/AAAA` 指向服务器 IP，**同一主机名**又充当每条 MX 的 target，无需再为「邮件主机」单独起一个名字。
-- 每个绑定的自定义域，把它的 `MX` 指到 `mail_domain`。
-- 通配 `*.<mail_domain>` 的 `MX` 指到 `mail_domain`，覆盖快速开始域名。
+- 只有 `mail_domain` 需要自身的 `A/AAAA` 指向服务器 IP；它同时充当每条 MX 的 target，无需再为「邮件主机」另起名字。
+- 通配 `*.<default_mail_domain>` 的 `MX` 指到 `mail_domain`，覆盖全部快速开始域名。
+- 用户绑定的自定义域，把它的 `MX` 指到 `mail_domain`。
+- `default_mail_domain` 缺省时回退为 `mail_domain`，退化成拆分前的「单一域名」模型（此时通配记录写成 `*.<mail_domain>`）。
 - 确保 `25/tcp` 入站可达服务器。
 
 自检命令：
 
 ```bash
-# mail_domain 是否解析到服务器 IP
-dig +short A mail.example.com          # 期望：203.0.113.10
+# mail_domain（MX target）是否解析到服务器 IP
+dig +short A mx.example.com            # 期望：203.0.113.10
+
+# 分配父域下的通配 MX（快速开始域名）是否指向 mail_domain
+dig +short MX foo.example.com          # 期望：10 mx.example.com.
 
 # 自定义用户域的 MX 是否指向 mail_domain
-dig +short MX alice.com                # 期望：10 mail.example.com.
-
-# 通配子域的 MX（快速开始域名）是否指向 mail_domain
-dig +short MX foo.mail.example.com     # 期望：10 mail.example.com.
+dig +short MX alice.com                # 期望：10 mx.example.com.
 ```
 
 ---
@@ -174,7 +180,8 @@ dig +short MX foo.mail.example.com     # 期望：10 mail.example.com.
 | `data_dir` | string | `""` | 否 | 数据目录。优先级：`data_dir`（非空）> 环境变量 `DATA_DIR` > 当前目录 `"."`；DB 位于 `<data_dir>/mail.db` |
 | `mailin.host` | string | `0.0.0.0` | 否 | SMTP 监听地址 |
 | `mailin.port` | int | `25` | 否 | SMTP 监听端口（`1..65535`）|
-| `mail_domain` | string | — | 是 | 邮件主域 / SMTP 主机名 / MX target；启动时规范化为小写 punycode |
+| `mail_domain` | string | — | 是 | **邮件主机名（MX target）**，如 `mx.example.com`。**只用于两处**：给用户的 MX 记录解析提示、SMTP 问候（EHLO）主机名。**不参与任何域名 / 地址分配**；启动时规范化为小写 punycode |
+| `default_mail_domain` | string | 回退为 `mail_domain` | 否 | **分配用父域名**，如 `example.com`。「快速开始」按 `<随机名>.<default_mail_domain>` 生成并绑定默认域名。缺省时回退为 `mail_domain`（与拆分前行为一致）；启动时规范化为小写 punycode，非法值直接启动报错 |
 | `max_message_bytes` | int64 | `26214400`（25 MiB） | 否 | 整封邮件字节上限；超出以 SMTP `552` 拒收 |
 | `max_attachment_bytes` | int64 | `20971520`（20 MiB） | 否 | 单个附件字节上限；超出跳过该附件（不截断）|
 | `max_attachments` | int | `20` | 否 | 附件数量上限；超出的被跳过 |

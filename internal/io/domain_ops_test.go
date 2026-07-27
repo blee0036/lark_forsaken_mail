@@ -131,7 +131,7 @@ func TestBindCrossUserConflictPropagatesAndMemoryUnchanged(t *testing.T) {
 }
 
 // TestBindDefaultReturnsDomainAndUpdatesMemory: BindDefault returns a
-// "<random>.<mail_domain>" domain and mirrors it into the routing map
+// "<random>.<default_mail_domain>" domain and mirrors it into the routing map
 // (requirement 3.5).
 func TestBindDefaultReturnsDomainAndUpdatesMemory(t *testing.T) {
 	o := newTestIO(t)

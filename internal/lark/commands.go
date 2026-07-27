@@ -166,8 +166,8 @@ func (b *Bot) runCommand(ctx context.Context, operator, lang string, cmd parsedC
 // (requirement 8.3). An unnormalizable domain is a deterministic rejection with
 // no write (requirement 8.5 / 3.2). A cross-user collision reports the domain is
 // already taken; any other error is a retryable backend failure. On success the
-// normalized domain, the MX target, and an example address are echoed
-// (requirement 3.7).
+// normalized domain, the MX target (cfg.MailDomain — its only user-facing role),
+// and an example address are echoed (requirement 3.7).
 func (b *Bot) cmdBind(ctx context.Context, operator, lang, arg string) (dedup.Outcome, error) {
 	if strings.TrimSpace(arg) == "" {
 		return b.reply(ctx, operator, i18n.T("usage_bind", lang))

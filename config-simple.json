@@ -6,7 +6,8 @@
     "host": "0.0.0.0",
     "port": 25
   },
-  "mail_domain": "example.com",
+  "mail_domain": "mx.example.com",
+  "default_mail_domain": "example.com",
   "max_message_bytes": 26214400,
   "max_attachment_bytes": 20971520,
   "max_attachments": 20,

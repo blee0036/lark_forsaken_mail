@@ -97,7 +97,8 @@ func newCommandBot(t *testing.T) (*Bot, *recordedSends) {
 	  "platform": "feishu",
 	  "default_lang": "en",
 	  "data_dir": "` + dir + `",
-	  "mail_domain": "example.com",
+	  "mail_domain": "mx.mailhost.test",
+	  "default_mail_domain": "alloc.test",
 	  "app_id": "a",
 	  "app_secret": "b",
 	  "admin_open_id": "` + testAdminOpenID + `"

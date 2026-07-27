@@ -145,8 +145,8 @@ func run() error {
 	// a goroutine because Serve blocks until shutdown.
 	go smtpSrv.Serve(core.HandleMail)
 
-	log.Printf("started: platform=%s mail_domain=%s smtp=%v upload=%t",
-		cfg.Platform, cfg.MailDomain, smtpSrv.Addr(), cfg.UploadURL != "")
+	log.Printf("started: platform=%s mail_domain=%s default_mail_domain=%s smtp=%v upload=%t",
+		cfg.Platform, cfg.MailDomain, cfg.DefaultMailDomain, smtpSrv.Addr(), cfg.UploadURL != "")
 
 	// Wait for a shutdown trigger: an OS signal (SIGINT/SIGTERM), a fatal Lark
 	// WebSocket error, or a fatal SMTP Serve exit. Any of the three drives the

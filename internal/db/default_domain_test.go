@@ -56,17 +56,18 @@ func TestBindDefaultDomainTxRoutableAndIdempotent(t *testing.T) {
 	d := newTestDB(t)
 	ctx := context.Background()
 	const (
-		larkID     = "ou_quickstart"
-		mailDomain = "example.com"
+		larkID = "ou_quickstart"
+		// The allocation parent is config.DefaultMailDomain, not the MX host.
+		defaultMailDomain = "example.com"
 	)
 
-	got, err := d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+	got, err := d.BindDefaultDomainTx(ctx, larkID, defaultMailDomain)
 	if err != nil {
 		t.Fatalf("first BindDefaultDomainTx: %v", err)
 	}
-	// The generated domain must be a subdomain of mailDomain.
-	if !strings.HasSuffix(got, "."+mailDomain) || got == "."+mailDomain {
-		t.Fatalf("bound domain %q is not a <label>.%s subdomain", got, mailDomain)
+	// The generated domain must be a subdomain of defaultMailDomain.
+	if !strings.HasSuffix(got, "."+defaultMailDomain) || got == "."+defaultMailDomain {
+		t.Fatalf("bound domain %q is not a <label>.%s subdomain", got, defaultMailDomain)
 	}
 
 	// It must be routable: SelectByDomain resolves it back to the owner.
@@ -79,7 +80,7 @@ func TestBindDefaultDomainTxRoutableAndIdempotent(t *testing.T) {
 	}
 
 	// A second call is idempotent: same domain, no new rows.
-	got2, err := d.BindDefaultDomainTx(ctx, larkID, mailDomain)
+	got2, err := d.BindDefaultDomainTx(ctx, larkID, defaultMailDomain)
 	if err != nil {
 		t.Fatalf("second BindDefaultDomainTx: %v", err)
 	}

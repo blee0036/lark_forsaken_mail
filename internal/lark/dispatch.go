@@ -388,8 +388,12 @@ func (b *Bot) showLang(ctx context.Context, operator, lang string) (dedup.Outcom
 // ---------------------------------------------------------------------------
 
 // doQuickStart runs the quick-start flow: it creates (or idempotently returns)
-// the operator's default routable domain and yields the confirmation text
-// (requirement 3.5). A DB failure is retryable (BindDefault is idempotent).
+// the operator's default routable domain — allocated under cfg.DefaultMailDomain
+// — and yields the confirmation text (requirement 3.5). A DB failure is
+// retryable (BindDefault is idempotent).
+//
+// The confirmation echoes cfg.MailDomain as the MX target only; the bound domain
+// itself comes from the allocation side (cfg.DefaultMailDomain).
 func (b *Bot) doQuickStart(ctx context.Context, operator, lang string) (string, dedup.Outcome, error) {
 	domain, err := b.io.BindDefault(ctx, operator)
 	if err != nil {
@@ -401,7 +405,8 @@ func (b *Bot) doQuickStart(ctx context.Context, operator, lang string) (string, 
 // cardBind binds the domain typed into the bind form (requirements 3.1, 3.2,
 // 3.3, 7.4). An empty / invalid domain is a deterministic rejection (toast, no
 // write); a cross-user collision reports the domain is taken; any other DB error
-// is retryable.
+// is retryable. The success toast shows cfg.MailDomain purely as the MX-record
+// target the user must point their own domain at.
 func (b *Bot) cardBind(ctx context.Context, operator, lang, rawDomain string) (*callback.CardActionTriggerResponse, dedup.Outcome, error) {
 	if strings.TrimSpace(rawDomain) == "" {
 		return cardToast(toastError, i18n.T("toast_domain_invalid", lang)), dedup.Committed, nil

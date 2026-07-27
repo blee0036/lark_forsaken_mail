@@ -78,16 +78,30 @@ type LimitsConfig struct {
 }
 
 // Config is the fully parsed, validated application configuration. All numeric
-// limits have been resolved to their effective values and MailDomain has been
-// normalized (requirement 19) so it matches the routing key derived from
+// limits have been resolved to their effective values and both mail domains have
+// been normalized (requirement 19) so they match the routing key derived from
 // inbound envelopes.
 type Config struct {
 	Platform    string
 	DefaultLang string
 	DataDir     string // raw configured value; "" means "unset" (see resolveDataDir)
 	Mailin      MailinConfig
-	MailDomain  string // normalized to punycode/lowercase
-	Limits      LimitsConfig
+
+	// MailDomain is this service's own mail host name (e.g. "mx.example.com"),
+	// normalized to punycode/lowercase. It has exactly two roles: the MX-record
+	// target advertised to users, and the SMTP greeting (EHLO) host name. It is
+	// NEVER used to allocate addresses or domains.
+	MailDomain string
+
+	// DefaultMailDomain is the parent domain under which quick-start default
+	// domains are allocated as "<random>.<default_mail_domain>" (e.g.
+	// "<random>.example.com"), normalized to punycode/lowercase. This is the
+	// only domain used for allocation. When omitted it falls back to MailDomain,
+	// which preserves the behavior of configs written before the two roles were
+	// split.
+	DefaultMailDomain string
+
+	Limits LimitsConfig
 
 	// Lark credentials. AppID and AppSecret authenticate the WebSocket long
 	// connection and HTTP API; VerificationToken and EncryptKey configure the
@@ -118,7 +132,12 @@ type fileConfig struct {
 	DefaultLang string       `json:"default_lang"`
 	DataDir     string       `json:"data_dir"`
 	Mailin      MailinConfig `json:"mailin"`
-	MailDomain  string       `json:"mail_domain"`
+
+	// MailDomain ("mail_domain") is the MX target / SMTP greeting host only;
+	// DefaultMailDomain ("default_mail_domain") is the allocation parent domain
+	// and defaults to MailDomain when omitted.
+	MailDomain        string `json:"mail_domain"`
+	DefaultMailDomain string `json:"default_mail_domain"`
 
 	// Numeric limits/timeouts. 0 or omitted => default, negative => error.
 	MaxMessageBytes    int64 `json:"max_message_bytes"`
@@ -178,7 +197,7 @@ func Load(path string) (*Config, error) {
 	if err := cfg.validateCredentials(); err != nil {
 		return nil, err
 	}
-	if err := cfg.validateMailDomain(raw.MailDomain); err != nil {
+	if err := cfg.validateMailDomains(raw.MailDomain, raw.DefaultMailDomain); err != nil {
 		return nil, err
 	}
 	if err := cfg.validateMailin(); err != nil {
@@ -233,15 +252,33 @@ func (c *Config) validateCredentials() error {
 	return nil
 }
 
-// validateMailDomain normalizes and validates mail_domain via internal/normalize
-// so the stored value matches the routing key derived from inbound envelopes
-// (requirement 10.5 / 19).
-func (c *Config) validateMailDomain(raw string) error {
-	nd, err := normalize.Domain(raw)
+// validateMailDomains normalizes and validates the two distinct mail domains via
+// internal/normalize, so both match the routing key derived from inbound
+// envelopes (requirement 10.5 / 19):
+//
+//   - mail_domain (e.g. "mx.example.com") is required. It is the service's own
+//     mail host: the MX-record target shown to users and the SMTP greeting host.
+//   - default_mail_domain (e.g. "example.com") is optional and is the parent
+//     domain used to allocate quick-start defaults as
+//     "<random>.<default_mail_domain>". When omitted it falls back to
+//     mail_domain, so pre-split configs keep their previous behavior.
+func (c *Config) validateMailDomains(rawMail, rawDefault string) error {
+	nd, err := normalize.Domain(rawMail)
 	if err != nil {
 		return fmt.Errorf("invalid mail_domain: %w", err)
 	}
 	c.MailDomain = nd
+
+	if strings.TrimSpace(rawDefault) == "" {
+		// Omitted: reuse mail_domain as the allocation parent (backward compat).
+		c.DefaultMailDomain = nd
+		return nil
+	}
+	dd, err := normalize.Domain(rawDefault)
+	if err != nil {
+		return fmt.Errorf("invalid default_mail_domain: %w", err)
+	}
+	c.DefaultMailDomain = dd
 	return nil
 }
 

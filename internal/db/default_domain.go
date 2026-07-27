@@ -40,8 +40,12 @@ const (
 
 // BindDefaultDomainTx implements the "quick start" flow: it guarantees the user
 // identified by larkID ends up with exactly one default domain of the form
-// "<random>.<mailDomain>", and that any number of concurrent callers for the
-// same user all return the identical domain (requirements 3.5, 16.10).
+// "<random>.<defaultMailDomain>", and that any number of concurrent callers for
+// the same user all return the identical domain (requirements 3.5, 16.10).
+//
+// defaultMailDomain is the caller's config.DefaultMailDomain (the allocation
+// parent, e.g. "example.com") — deliberately NOT config.MailDomain, which is
+// only the MX target / SMTP greeting host (e.g. "mx.example.com").
 //
 // Guarantees:
 //   - At most one row in default_domain per user (enforced by its lark_id
@@ -65,10 +69,10 @@ const (
 // the winner's row back within its own transaction. Write-lock contention that
 // outlives busy_timeout surfaces as SQLITE_BUSY and is retried with bounded
 // backoff.
-func (d *DB) BindDefaultDomainTx(ctx context.Context, larkID, mailDomain string) (domain string, err error) {
+func (d *DB) BindDefaultDomainTx(ctx context.Context, larkID, defaultMailDomain string) (domain string, err error) {
 	var lastErr error
 	for attempt := 0; attempt <= bindMaxBusyRetries; attempt++ {
-		domain, err = d.bindDefaultDomainAttempt(ctx, larkID, mailDomain)
+		domain, err = d.bindDefaultDomainAttempt(ctx, larkID, defaultMailDomain)
 		if err == nil {
 			return domain, nil
 		}
@@ -92,7 +96,7 @@ func (d *DB) BindDefaultDomainTx(ctx context.Context, larkID, mailDomain string)
 // bindDefaultDomainAttempt performs one full attempt: the idempotent fast path
 // followed, when needed, by the conflict-winner transaction. It is retried by
 // BindDefaultDomainTx only on SQLITE_BUSY.
-func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, mailDomain string) (string, error) {
+func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDomain string) (string, error) {
 	// 1. Idempotent fast path: if the user already has a default domain, return
 	// it without taking the write lock. The FK integrity constraint guarantees
 	// the referenced domain_user row still exists, so no extra existence check
@@ -127,7 +131,7 @@ func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, mailDomain st
 	// dirtying the savepoint, so we can simply try another label.
 	candidate := ""
 	for i := 0; i < bindMaxNameAttempts; i++ {
-		name := d.generateDomainLabel() + "." + mailDomain
+		name := d.generateDomainLabel() + "." + defaultMailDomain
 		res, err := tx.ExecContext(ctx,
 			`INSERT INTO domain_user (domain, lark_id) VALUES (?, ?)
 			 ON CONFLICT(domain) DO NOTHING`,

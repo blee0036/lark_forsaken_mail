@@ -29,7 +29,8 @@ func validConfig(t *testing.T) string {
 	  "default_lang": "zh",
 	  "data_dir": "` + dataDir + `",
 	  "mailin": {"host": "0.0.0.0", "port": 25},
-	  "mail_domain": "Example.COM.",
+	  "mail_domain": "MX.Example.COM.",
+	  "default_mail_domain": "Example.COM.",
 	  "app_id": "cli_x",
 	  "app_secret": "secret",
 	  "admin_open_id": "ou_abc123"
@@ -72,9 +73,48 @@ func TestLoadDefaultsAndNormalization(t *testing.T) {
 	if cfg.Limits.MaxMessageBytes != 25<<20 || cfg.Limits.MaxAttachmentBytes != 20<<20 {
 		t.Errorf("byte limits = %d/%d, want %d/%d", cfg.Limits.MaxMessageBytes, cfg.Limits.MaxAttachmentBytes, 25<<20, 20<<20)
 	}
-	// mail_domain is normalized (lowercased, trailing dot stripped).
-	if cfg.MailDomain != "example.com" {
-		t.Errorf("MailDomain = %q, want %q", cfg.MailDomain, "example.com")
+	// Both domains are normalized (lowercased, trailing dot stripped) and stay
+	// distinct: mail_domain is the MX host, default_mail_domain the allocation
+	// parent.
+	if cfg.MailDomain != "mx.example.com" {
+		t.Errorf("MailDomain = %q, want %q", cfg.MailDomain, "mx.example.com")
+	}
+	if cfg.DefaultMailDomain != "example.com" {
+		t.Errorf("DefaultMailDomain = %q, want %q", cfg.DefaultMailDomain, "example.com")
+	}
+}
+
+// TestDefaultMailDomainFallsBackToMailDomain covers the backward-compatible
+// path: a config that omits default_mail_domain allocates under mail_domain,
+// exactly as it did before the two roles were split.
+func TestDefaultMailDomainFallsBackToMailDomain(t *testing.T) {
+	body := `{
+	  "platform": "feishu", "default_lang": "zh", "data_dir": "` + filepath.ToSlash(t.TempDir()) + `",
+	  "mail_domain": "MX.Example.COM.", "app_id": "a", "app_secret": "b"
+	}`
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MailDomain != "mx.example.com" {
+		t.Errorf("MailDomain = %q, want %q", cfg.MailDomain, "mx.example.com")
+	}
+	if cfg.DefaultMailDomain != cfg.MailDomain {
+		t.Errorf("DefaultMailDomain = %q, want fallback to MailDomain %q", cfg.DefaultMailDomain, cfg.MailDomain)
+	}
+}
+
+// TestInvalidDefaultMailDomainRejected: default_mail_domain, when present, must
+// be a valid host name — a bad value fails startup instead of silently falling
+// back to mail_domain.
+func TestInvalidDefaultMailDomainRejected(t *testing.T) {
+	body := `{
+	  "platform": "feishu", "default_lang": "zh", "data_dir": "` + filepath.ToSlash(t.TempDir()) + `",
+	  "mail_domain": "mx.example.com", "default_mail_domain": "not a domain",
+	  "app_id": "a", "app_secret": "b"
+	}`
+	if _, err := Load(writeConfig(t, body)); err == nil {
+		t.Error("invalid default_mail_domain: want error, got nil")
 	}
 }
 

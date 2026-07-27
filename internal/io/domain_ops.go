@@ -83,10 +83,15 @@ func (o *IO) Bind(ctx context.Context, larkID, rawDomain string) (string, error)
 
 // BindDefault runs the "quick start" flow: it delegates to
 // db.BindDefaultDomainTx (which atomically generates and persists a
-// "<random>.<mail_domain>" default, returning the same domain for concurrent
-// callers) and, on success, mirrors the returned domain into the in-memory
-// routing map. It returns the bound domain (requirement 3.5). Any DB error is
-// propagated and the map is left untouched.
+// "<random>.<default_mail_domain>" default, returning the same domain for
+// concurrent callers) and, on success, mirrors the returned domain into the
+// in-memory routing map. It returns the bound domain (requirement 3.5). Any DB
+// error is propagated and the map is left untouched.
+//
+// Allocation uses cfg.DefaultMailDomain (e.g. "example.com"), never
+// cfg.MailDomain (e.g. "mx.example.com"): mail_domain is only the MX target /
+// SMTP greeting host, so allocating under it would hand out addresses on the
+// mail host itself instead of the domain reserved for user allocation.
 //
 // The DB transaction and the map mirror run together under domainWriteMu, so
 // the "DB change + map change" sequence is serialized against other domain
@@ -95,7 +100,7 @@ func (o *IO) BindDefault(ctx context.Context, larkID string) (string, error) {
 	// Serialize the DB tx + map mirror under domainWriteMu (P1-2).
 	o.domainWriteMu.Lock()
 	defer o.domainWriteMu.Unlock()
-	domain, err := o.db.BindDefaultDomainTx(ctx, larkID, o.cfg.MailDomain)
+	domain, err := o.db.BindDefaultDomainTx(ctx, larkID, o.cfg.DefaultMailDomain)
 	if err != nil {
 		return "", err
 	}

@@ -54,6 +54,10 @@ type Server struct {
 // taken from config; MaxMessageBytes drives go-smtp's size limit that yields
 // the 552 rejection (requirement 1.8).
 func New(cfg *config.Config) *Server {
+	// The EHLO/greeting name is the service's own mail host, i.e. cfg.MailDomain
+	// (e.g. "mx.example.com") — the same name every MX record targets. It is
+	// deliberately NOT cfg.DefaultMailDomain, which only names the parent domain
+	// used to allocate user domains.
 	greet := cfg.MailDomain
 	if greet == "" {
 		greet = defaultGreetDomain
