@@ -13,20 +13,15 @@ import (
 
 // platformMaxFileBytes is the per-file byte ceiling for a Lark / Feishu file
 // message. The open-platform "upload file" API (im/v1/files) documents a 30 MB
-// limit per file, so any attachment or the content.html blob larger than this
-// cannot be delivered as a file message and is reported as a platform-stage
-// skip instead (requirement 5.5). The SMTP-stage per-attachment limit
+// limit per file, so any attachment larger than this cannot be delivered as a
+// file message and is reported as a platform-stage skip instead (requirement
+// 5.5). The SMTP-stage per-attachment limit
 // (config MaxAttachmentBytes, default 20 MiB) is enforced earlier in the
-// parser; this second, coarser ceiling guards the platform boundary and also
-// covers content.html (which is never subject to the SMTP attachment limit).
+// parser; this second, coarser ceiling guards the platform boundary.
 //
 // 30 MiB (30<<20) is used as a safe interpretation of the documented ~30 MB
 // value; if a future SDK revision publishes a more precise figure, adjust here.
 const platformMaxFileBytes int64 = 30 << 20
-
-// contentHTMLName is the file name used when delivering the raw HTML body as a
-// file message (requirement 5.2).
-const contentHTMLName = "content.html"
 
 // perMailDeliveryTimeout bounds the whole delivery of a single mail (optional
 // HTML upload + card/text send + every file send). Every send derives its
@@ -54,15 +49,12 @@ type ownerGroup struct {
 }
 
 // deliveryPlan is the result of the pre-card platform precheck (requirement
-// 5.5): which attachments / content.html can actually be sent, and the combined
+// 5.5): which attachments can actually be sent, and the combined
 // human-readable "skipped" hints (SMTP-stage + platform-stage) to surface on the
 // card.
 type deliveryPlan struct {
 	// attachments are the attachments small enough to send as file messages.
 	attachments []smtp.Attachment
-	// html is the raw HTML body to send as content.html, or nil when there is
-	// no HTML body or it exceeds the platform file limit.
-	html []byte
 	// skippedHints are localized, display-ready lines describing every skipped
 	// item, combining the parser's SMTP-stage skips (mail.Skipped) with the
 	// platform-stage skips computed here (requirement 5.5).
@@ -222,16 +214,11 @@ func (o *IO) deliverToUser(ctx context.Context, larkID string, hitReceivers []st
 		o.sendTextFallback(ctx, larkID, mail, hitReceivers, plan.skippedHints, lang, viewURL)
 	}
 
-	// Send sendable attachments, then content.html. A single failure logs and
-	// continues — it must not abort the whole mail (requirement 5.6).
+	// Send attachments. A single failure logs and continues; it must not abort
+	// the whole mail (requirement 5.6).
 	for _, att := range plan.attachments {
 		if serr := o.sender.SendFile(ctx, larkID, att.Filename, att.Content); serr != nil {
 			log.Printf("io: send attachment %q to %s failed (continuing): %v", att.Filename, larkID, serr)
-		}
-	}
-	if plan.html != nil {
-		if serr := o.sender.SendFile(ctx, larkID, contentHTMLName, plan.html); serr != nil {
-			log.Printf("io: send content.html to %s failed (continuing): %v", larkID, serr)
 		}
 	}
 }
@@ -353,7 +340,7 @@ func filterBlocked(addrs []string, blocked map[string]struct{}) []string {
 
 // buildDeliveryPlan computes the pre-card delivery plan (requirement 5.5): it
 // combines the parser's SMTP-stage skips with a platform-stage precheck of each
-// attachment and the content.html against platformMaxFileBytes, splitting them
+// attachment against platformMaxFileBytes, splitting them
 // into sendable items and localized "skipped" hints.
 func buildDeliveryPlan(mail *smtp.ParsedMail, lang string) deliveryPlan {
 	var plan deliveryPlan
@@ -372,16 +359,6 @@ func buildDeliveryPlan(mail *smtp.ParsedMail, lang string) deliveryPlan {
 			continue
 		}
 		plan.attachments = append(plan.attachments, att)
-	}
-
-	// Platform-stage precheck: the raw HTML body sent as content.html.
-	if strings.TrimSpace(mail.HTML) != "" {
-		htmlBytes := []byte(mail.HTML)
-		if int64(len(htmlBytes)) > platformMaxFileBytes {
-			plan.skippedHints = append(plan.skippedHints, platformSkipHint(contentHTMLName, lang))
-		} else {
-			plan.html = htmlBytes
-		}
 	}
 
 	return plan

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"math/rand"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -92,6 +93,24 @@ func TestBindDefaultDomainTxRoutableAndIdempotent(t *testing.T) {
 	}
 	if n := countRows(t, d, "domain_user"); n != 1 {
 		t.Errorf("domain_user count = %d, want 1", n)
+	}
+}
+
+func TestRandomDomainLabelIsReadableAndDNSSafe(t *testing.T) {
+	pattern := regexp.MustCompile(`^[a-z]+-[a-z]+$`)
+	seen := make(map[string]struct{})
+	for i := 0; i < 100; i++ {
+		label := randomDomainLabel()
+		if !pattern.MatchString(label) {
+			t.Fatalf("randomDomainLabel() = %q, want lowercase adjective-noun", label)
+		}
+		if len(label) > 63 {
+			t.Fatalf("randomDomainLabel() length = %d, exceeds DNS label limit: %q", len(label), label)
+		}
+		seen[label] = struct{}{}
+	}
+	if len(seen) == 1 {
+		t.Fatal("randomDomainLabel returned the same label 100 times")
 	}
 }
 

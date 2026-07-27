@@ -2,13 +2,13 @@ package db
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	mrand "math/rand/v2"
 	"time"
 
+	petname "github.com/dustinkirkland/golang-petname"
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -17,25 +17,12 @@ import (
 // on purpose: the DSN already carries busy_timeout(5000), so the driver's own
 // busy handler absorbs the vast majority of write-lock contention before ever
 // surfacing SQLITE_BUSY; the retry loop here is a bounded belt-and-suspenders
-// layer on top (requirement 3.5). domainLabelLen/alphabet size the random label
-// so accidental collisions with an existing domain are astronomically unlikely,
-// making the regenerate path effectively dead code outside tests.
+// layer on top (requirement 3.5). Name collisions are handled by the same
+// bounded regenerate path used for concurrent allocations.
 const (
-	bindMaxBusyRetries   = 5
-	bindBaseBackoff      = 5 * time.Millisecond
-	bindMaxNameAttempts  = 8
-	defaultDomainLabelLn = 12
-)
-
-// domainLabelAlphabet is a 32-symbol, DNS-safe alphabet (lowercase letters plus
-// digits 2-7, i.e. RFC 4648 base32 lowercased). Its length divides 256 evenly,
-// so mapping a random byte with a modulo introduces no bias. The first label
-// character is drawn from the 26 letters only, keeping the label a valid, lower
-// cased hostname label under the normalization applied elsewhere (requirement
-// 19), and avoiding any all-digit label.
-const (
-	domainLabelAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
-	domainLabelLetters  = "abcdefghijklmnopqrstuvwxyz"
+	bindMaxBusyRetries  = 5
+	bindBaseBackoff     = 5 * time.Millisecond
+	bindMaxNameAttempts = 8
 )
 
 // BindDefaultDomainTx implements the "quick start" flow: it guarantees the user
@@ -232,7 +219,7 @@ func (d *DB) selectDefaultDomain(ctx context.Context, q rowQuerier, larkID strin
 }
 
 // generateDomainLabel returns the next random subdomain label, using the
-// test-injected generator when present and the crypto/rand default otherwise.
+// test-injected generator when present and the readable default otherwise.
 func (d *DB) generateDomainLabel() string {
 	if d.randName != nil {
 		return d.randName()
@@ -240,24 +227,12 @@ func (d *DB) generateDomainLabel() string {
 	return randomDomainLabel()
 }
 
-// randomDomainLabel produces a DNS-safe, lowercase random label. It is backed by
-// crypto/rand so a user's default routing subdomain is not guessable; on the
-// (documented-as-impossible on Go 1.24+) chance crypto/rand fails, it falls back
-// to math/rand so it still returns a usable label rather than panicking.
+// randomDomainLabel produces a readable, DNS-safe adjective-noun label. The
+// petname package maintains substantially larger word lists than would be
+// practical to duplicate here; the database unique constraint and regeneration
+// loop remain the source of truth for collisions.
 func randomDomainLabel() string {
-	b := make([]byte, defaultDomainLabelLn)
-	if _, err := rand.Read(b); err != nil {
-		for i := range b {
-			b[i] = byte(mrand.UintN(256))
-		}
-	}
-	out := make([]byte, defaultDomainLabelLn)
-	// First character: a letter, so the label is never all-digits.
-	out[0] = domainLabelLetters[int(b[0])%len(domainLabelLetters)]
-	for i := 1; i < len(b); i++ {
-		out[i] = domainLabelAlphabet[int(b[i])%len(domainLabelAlphabet)]
-	}
-	return string(out)
+	return petname.Generate(2, "-")
 }
 
 // isBusyErr reports whether err is a SQLite busy/locked condition worth retrying.

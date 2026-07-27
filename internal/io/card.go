@@ -472,8 +472,8 @@ var (
 
 // buildBodyPreview produces the preview text for the card body: it prefers the
 // sanitized HTML part and falls back to the plain-text part (requirement
-// 4.3). The returned text is a preview only — the full HTML is delivered
-// separately via content.html / the browser-view link.
+// 4.3). The returned text is a preview only; when configured, the browser-view
+// link provides access to the full HTML.
 func buildBodyPreview(mail *smtp.ParsedMail) string {
 	if strings.TrimSpace(mail.HTML) != "" {
 		if p := sanitizeHTMLPreview(mail.HTML); strings.TrimSpace(p) != "" {

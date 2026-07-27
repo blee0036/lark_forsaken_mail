@@ -489,8 +489,8 @@ func TestHandleMailUsesMailCtxDerivedContext(t *testing.T) {
 }
 
 // TestHandleMailUploadSuccessAddsViewURL covers requirement 5.3/12.2: a
-// successful HTML upload yields a browser-view link in the card, and the raw
-// HTML is also delivered as content.html.
+// successful HTML upload yields a browser-view link in the card without sending
+// the raw body as a file.
 func TestHandleMailUploadSuccessAddsViewURL(t *testing.T) {
 	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
 	o.cfg.UploadURL = "https://view.example.com"
@@ -498,6 +498,9 @@ func TestHandleMailUploadSuccessAddsViewURL(t *testing.T) {
 
 	mail := mailWithEnvelope("s@ext.com", "a@one.example.com")
 	mail.HTML = "<p>hello</p>"
+	mail.Attachments = []smtp.Attachment{
+		{Filename: "attached.html", ContentType: "text/html", Content: []byte("<p>attachment</p>")},
+	}
 
 	o.HandleMail(mail)
 
@@ -507,14 +510,14 @@ func TestHandleMailUploadSuccessAddsViewURL(t *testing.T) {
 	if !strings.Contains(ms.cardCalls[0].payload, "https://view.example.com/mail/uuid123") {
 		t.Fatalf("card must contain the browser-view URL; got: %s", ms.cardCalls[0].payload)
 	}
-	if !contains(ms.fileNames(), contentHTMLName) {
-		t.Fatalf("content.html must be delivered as a file; got files %v", ms.fileNames())
+	if got := ms.fileNames(); len(got) != 1 || got[0] != "attached.html" {
+		t.Fatalf("file sends = %v, want only the explicit HTML attachment", got)
 	}
 }
 
 // TestHandleMailUploadFailureStillDelivers covers requirement 5.4/12.3: an
-// upload failure drops only the view button; the card and content.html are still
-// delivered.
+// upload failure drops only the view button; the card is still delivered and no
+// raw HTML file is sent.
 func TestHandleMailUploadFailureStillDelivers(t *testing.T) {
 	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
 	o.cfg.UploadURL = "https://view.example.com"
@@ -533,8 +536,8 @@ func TestHandleMailUploadFailureStillDelivers(t *testing.T) {
 	if strings.Contains(ms.cardCalls[0].payload, "/mail/") {
 		t.Errorf("card must not contain a view URL after upload failure; got: %s", ms.cardCalls[0].payload)
 	}
-	if !contains(ms.fileNames(), contentHTMLName) {
-		t.Fatalf("content.html must still be delivered; got files %v", ms.fileNames())
+	if len(ms.fileNames()) != 0 {
+		t.Fatalf("HTML body must not be delivered as a file; got files %v", ms.fileNames())
 	}
 }
 

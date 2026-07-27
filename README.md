@@ -98,7 +98,7 @@
 
 | 菜单条目 | `event_key` | 触发动作 |
 | --- | --- | --- |
-| 快速开始 | `quick_start` | 为用户创建（或幂等返回）一个 `<随机名>.<default_mail_domain>` 默认可路由域名，回执绑定信息与 MX 指向（`mail_domain`）|
+| 快速开始 | `quick_start` | 为用户创建（或幂等返回）一个 `<形容词>-<名词>.<default_mail_domain>` 默认可路由域名，回执绑定信息与 MX 指向（`mail_domain`）|
 | 我的域名 | `my_domains` | 打开分页的域名列表卡片（含「新增域名」表单入口、逐条「解绑」）|
 | 屏蔽管理 | `block_mgmt` | 打开屏蔽管理分类菜单（被屏蔽的发件域名 / 发件人 / 收件人）|
 | 帮助 | `help` | 打开分类帮助卡片 |
@@ -308,7 +308,7 @@ ls -l ./data/mail.db
 
 ## 可选：Cloudflare Worker（HTML 浏览器查看）
 
-对于富文本 HTML 邮件，可选地把原始 HTML 上传到一个 Cloudflare Worker，卡片上会多出「在浏览器查看」按钮，链接形如 `<upload_url>/mail/<uuid>`。不配置也不影响正文与附件投递。
+对于富文本 HTML 邮件，可选地把原始 HTML 上传到一个 Cloudflare Worker，卡片上会多出「在浏览器查看」按钮，链接形如 `<upload_url>/mail/<uuid>`。不配置也不影响正文与附件投递。邮件本身的原始 HTML 正文不会再额外生成 `content.html` 文件消息；邮件中原本存在的 HTML 附件仍会正常投递。
 
 脚本见 `cloudflare_worker_script/mail-html.js`。部署要点：
 
