@@ -43,9 +43,9 @@ import (
 // UI strategy (requirement 7.5 — "就地更新原卡片或 toast，不刷屏"): the two input
 // paths differ by whether an ORIGINAL card exists to update:
 //   - onCardAction NAVIGATION (a tap on an existing card): the callback response
-//     carries the target card (CardActionTriggerResponse.Card, type "card_json"),
-//     so the platform REPLACES the tapped card in place — no new message, no
-//     chat spam. See updateCard / cardUpdateResponse.
+//     carries the target card (CardActionTriggerResponse.Card, type "raw"), so
+//     the platform REPLACES the tapped card in place — no new message, no chat
+//     spam. See updateCard / cardUpdateResponse.
 //   - onCardAction MUTATIONS (bind / unbind / block / set-lang / broadcast): a
 //     small Toast in the callback response, no new card.
 //   - onBotMenu taps and text commands have NO original card to update, so they
@@ -244,12 +244,19 @@ func (b *Bot) onCardAction(ctx context.Context, ev *callback.CardActionTriggerEv
 	}
 }
 
-// cardTypeCardJSON is the callback.Card.Type value that carries a raw Card 2.0
-// JSON payload in Card.Data (SDK v3.9.9: "type为card_json时：data为larkcard.Message
-// Card"; the cardkit builders pair the same "card_json" type with a
-// {"schema":"2.0",...} data value). The platform uses it to REPLACE the tapped
-// card in place (requirement 7.5).
-const cardTypeCardJSON = "card_json"
+// cardTypeRaw is the callback.Card.Type value that carries a RAW Card JSON
+// payload (our schema-2.0 {"schema":"2.0",...} cards) in Card.Data, so the
+// platform REPLACES the tapped card in place (requirement 7.5).
+//
+// It must be "raw", NOT "card_json": in a card.action.trigger callback response
+// the SDK maps type "card_json" to the LEGACY v1 larkcard.MessageCard
+// ({config,header,elements}) and type "template" to a TemplateCard, leaving
+// "raw" as the only type whose data is an as-is Card JSON. Feeding a schema-2.0
+// body under type "card_json" makes the client fail to render the update and
+// surface the toast "出错了，请稍后重试 code: 200672"; "raw" renders it correctly.
+// (Note: the cardkit OpenAPI's create-card endpoint uses "card_json" for a 2.0
+// string, but that is a DIFFERENT API from this callback response.)
+const cardTypeRaw = "raw"
 
 // cardUpdateResponse builds an in-place card-update callback response from an
 // already-serialized Card 2.0 JSON string. Populating Card (not Toast) makes the
@@ -260,7 +267,7 @@ const cardTypeCardJSON = "card_json"
 func cardUpdateResponse(cardJSON string) *callback.CardActionTriggerResponse {
 	return &callback.CardActionTriggerResponse{
 		Card: &callback.Card{
-			Type: cardTypeCardJSON,
+			Type: cardTypeRaw,
 			Data: json.RawMessage(cardJSON),
 		},
 	}

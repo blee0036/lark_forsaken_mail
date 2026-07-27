@@ -71,10 +71,10 @@ func cardAction(openID string, value map[string]interface{}) *callback.CardActio
 }
 
 // updatedCardJSON asserts resp is an in-place card UPDATE — Card populated with a
-// "card_json" payload and NO Toast — and returns the carried Card 2.0 JSON. This
-// is the navigation feedback that REPLACES the tapped card instead of sending a
-// new message (requirement 7.5, "就地更新原卡片"). It reads the card out of the SDK
-// Card.Data field, where onCardAction stashes it as a json.RawMessage.
+// "raw" schema-2.0 payload and NO Toast — and returns the carried Card 2.0 JSON.
+// This is the navigation feedback that REPLACES the tapped card instead of
+// sending a new message (requirement 7.5, "就地更新原卡片"). It reads the card out of
+// the SDK Card.Data field, where onCardAction stashes it as a json.RawMessage.
 func updatedCardJSON(t *testing.T, resp *callback.CardActionTriggerResponse) string {
 	t.Helper()
 	if resp == nil {
@@ -86,8 +86,13 @@ func updatedCardJSON(t *testing.T, resp *callback.CardActionTriggerResponse) str
 	if resp.Card == nil {
 		t.Fatal("response.Card is nil, want an in-place card update")
 	}
-	if resp.Card.Type != cardTypeCardJSON {
-		t.Errorf("card update type = %q, want %q", resp.Card.Type, cardTypeCardJSON)
+	if resp.Card.Type != cardTypeRaw {
+		t.Errorf("card update type = %q, want %q", resp.Card.Type, cardTypeRaw)
+	}
+	// Guard against a regression to the legacy value that breaks schema-2.0
+	// rendering on the client (surfaces as toast "code: 200672").
+	if resp.Card.Type == "card_json" {
+		t.Error("card update type is the legacy \"card_json\"; schema-2.0 cards must use \"raw\"")
 	}
 	raw, ok := resp.Card.Data.(json.RawMessage)
 	if !ok {
@@ -294,7 +299,7 @@ func TestOnCardAction_MissingValueSafeToast(t *testing.T) {
 
 // TestOnCardAction_NavigationUpdatesInPlace proves every card-callback NAVIGATION
 // action updates the TAPPED card in place — the callback response carries the
-// target card (type card_json) and NO new message is sent — instead of spamming
+// target card (type raw) and NO new message is sent — instead of spamming
 // the DM with a fresh card on every tap (requirement 7.5, "就地更新原卡片或 toast，
 // 不刷屏"). Each case decodes the returned card and asserts a distinguishing
 // feature (header title + a button/marker unique to that target card).
