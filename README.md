@@ -242,6 +242,7 @@ docker pull ghcr.io/blee0036/lark_forsaken_mail:latest
 
 ```bash
 docker run -d --name lark-forsaken-mail \
+  --restart unless-stopped \
   -p 25:25 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -v "$(pwd)/data:/data" \
@@ -252,6 +253,7 @@ Windows PowerShell 下把 `$(pwd)` 换成 `${PWD}`：
 
 ```powershell
 docker run -d --name lark-forsaken-mail `
+  --restart unless-stopped `
   -p 25:25 `
   -v "${PWD}/config.json:/app/config.json:ro" `
   -v "${PWD}/data:/data" `
