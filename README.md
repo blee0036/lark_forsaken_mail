@@ -212,7 +212,31 @@ return v                    // 正值：原样使用
 
 ## 运行（Docker）
 
+### 推荐镜像
+
+```
+ghcr.io/blee0036/lark_forsaken_mail:latest
+```
+
+由 [`.github/workflows/docker.yml`](.github/workflows/docker.yml) 在推送版本 tag（`v*`）时构建并发布到 GitHub Container Registry，**多架构**（`linux/amd64` + `linux/arm64`），无需自行 `docker build`。
+
+```bash
+docker pull ghcr.io/blee0036/lark_forsaken_mail:latest
+```
+
+可用 tag：
+
+| Tag | 含义 |
+| --- | --- |
+| `latest` | 最新一次版本 tag 构建（仅 tag 构建会更新它）|
+| `x.y.z` | 精确版本（对应 git tag `vx.y.z`，如 `0.0.2`），**生产环境建议固定到这一级** |
+| `x.y` | 该 minor 系列的最新补丁版 |
+
+> 若 `docker pull` 报 `unauthorized` / `denied`，说明该 GHCR 包仍是私有的：仓库维护者到 GitHub Packages 页面把 package 可见性改为 public，或使用方先 `docker login ghcr.io`（用户名 = GitHub 账号，密码 = 具备 `read:packages` 的 PAT）。
+
 镜像内已内置示例配置到 `/app/config.json` 并声明数据卷 `/data`（`ENV DATA_DIR=/data`），默认命令为 `./bot -config /app/config.json`，暴露端口 `25`。
+
+### 启动命令
 
 **唯一推荐的启动命令**——挂载**只读**的 `config.json` 覆盖镜像内示例，并挂载**整个数据目录**到 `/data`（这样 `mail.db` 及其 `-wal` / `-shm` 一并持久化）：
 
@@ -221,7 +245,7 @@ docker run -d --name lark-forsaken-mail \
   -p 25:25 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -v "$(pwd)/data:/data" \
-  <image>
+  ghcr.io/blee0036/lark_forsaken_mail:latest
 ```
 
 Windows PowerShell 下把 `$(pwd)` 换成 `${PWD}`：
@@ -231,7 +255,7 @@ docker run -d --name lark-forsaken-mail `
   -p 25:25 `
   -v "${PWD}/config.json:/app/config.json:ro" `
   -v "${PWD}/data:/data" `
-  <image>
+  ghcr.io/blee0036/lark_forsaken_mail:latest
 ```
 
 说明：
