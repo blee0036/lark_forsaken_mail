@@ -392,14 +392,18 @@ func (b *Bot) showLang(ctx context.Context, operator, lang string) (dedup.Outcom
 // — and yields the confirmation text (requirement 3.5). A DB failure is
 // retryable (BindDefault is idempotent).
 //
-// The confirmation echoes cfg.MailDomain as the MX target only; the bound domain
-// itself comes from the allocation side (cfg.DefaultMailDomain).
+// The confirmation uses toast_bound_default, NOT the toast_bound variant used by
+// manual binds: a default domain lives under cfg.DefaultMailDomain, whose DNS
+// (including the wildcard MX pointing at cfg.MailDomain) is the service
+// operator's responsibility. Telling the user to add an MX record for a domain
+// they do not control would be wrong, so the MX hint — and with it cfg.MailDomain
+// — is deliberately absent here (requirement 3.7).
 func (b *Bot) doQuickStart(ctx context.Context, operator, lang string) (string, dedup.Outcome, error) {
 	domain, err := b.io.BindDefault(ctx, operator)
 	if err != nil {
 		return "", dedup.Aborted, fmt.Errorf("lark: quick start for %s: %w", operator, err)
 	}
-	return i18n.Tf("toast_bound", lang, domain, b.cfg.MailDomain, domain), dedup.Committed, nil
+	return i18n.Tf("toast_bound_default", lang, domain, domain), dedup.Committed, nil
 }
 
 // cardBind binds the domain typed into the bind form (requirements 3.1, 3.2,

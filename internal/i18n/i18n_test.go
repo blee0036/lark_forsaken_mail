@@ -99,6 +99,23 @@ func TestTf(t *testing.T) {
 		t.Errorf("Tf(toast_bound, en) = %q, still contains an unfilled verb", boundEN)
 	}
 
+	// toast_bound_default is the Quick Start variant: two %s verbs (bound domain,
+	// example domain) and — because the default domain's DNS belongs to the
+	// service operator, not the user — it must NEVER instruct the user to add an
+	// MX record.
+	for _, lang := range []string{"en", "zh"} {
+		got := Tf("toast_bound_default", lang, "rand.example.com", "rand.example.com")
+		if !strings.Contains(got, "rand.example.com") {
+			t.Errorf("Tf(toast_bound_default, %s) = %q, expected the bound domain", lang, got)
+		}
+		if strings.Contains(got, "%s") {
+			t.Errorf("Tf(toast_bound_default, %s) = %q, still contains an unfilled verb", lang, got)
+		}
+		if strings.Contains(strings.ToUpper(got), "MX") {
+			t.Errorf("Tf(toast_bound_default, %s) = %q, must not mention MX records for a default-allocated domain", lang, got)
+		}
+	}
+
 	// broadcast_done carries two %d verbs (sent, failed).
 	doneZH := Tf("broadcast_done", "zh", 3, 1)
 	for _, sub := range []string{"3", "1"} {

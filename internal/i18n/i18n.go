@@ -219,9 +219,25 @@ var texts = map[string]LangTexts{
 	// ---------------------------------------------------------------------
 	// Toasts / result messages (%s / %d are filled via Tf)
 	// ---------------------------------------------------------------------
+	// toast_bound confirms a MANUALLY bound domain (/bind, the Add Domain form):
+	// the user owns that domain's DNS, so they must point its MX record at the
+	// service's mail host. Verbs: bound domain, MX target (config mail_domain),
+	// example address domain.
 	"toast_bound": {
 		EN: "✅ Domain `%s` bound.\nAdd an MX record pointing to `%s`.\nExample address: `someone@%s`",
 		ZH: "✅ 域名 `%s` 绑定成功。\n请添加指向 `%s` 的 MX 记录。\n示例地址：`someone@%s`",
+	},
+	// toast_bound_default confirms a DEFAULT domain allocated by Quick Start
+	// under config default_mail_domain. That parent domain's DNS (including the
+	// wildcard MX) belongs to the service operator, not the user, so this variant
+	// deliberately omits the MX-record instruction — the address works right away
+	// and there is nothing for the user to configure. Verbs: bound domain,
+	// example address domain.
+	"toast_bound_default": {
+		EN: "✅ Your address is ready — domain `%s` is bound and already receiving mail.\n" +
+			"\nExample address: `someone@%s`",
+		ZH: "✅ 地址已就绪——域名 `%s` 已绑定并可直接收信。\n" +
+			"\n示例地址：`someone@%s`",
 	},
 	"toast_unbound": {
 		EN: "✅ Domain unbound.",
