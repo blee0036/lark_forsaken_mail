@@ -52,10 +52,11 @@ type DB struct {
 
 	// randName generates the random subdomain label used by the "quick start"
 	// default-domain binding (BindDefaultDomainTx). It is nil in normal
-	// operation, in which case a crypto/rand-backed generator is used; tests
-	// override it to force deterministic names and domain_user collisions
-	// (requirement 3.5). It is set once before any concurrent bind and only
-	// read thereafter, so no synchronization is required.
+	// operation, in which case the tiered petname/random generator in
+	// generateDomainLabel is used; tests override it to force deterministic
+	// names and domain_user collisions (requirement 3.5). It is set once before
+	// any concurrent bind and only read thereafter, so no synchronization is
+	// required.
 	randName func() string
 }
 

@@ -96,21 +96,47 @@ func TestBindDefaultDomainTxRoutableAndIdempotent(t *testing.T) {
 	}
 }
 
-func TestRandomDomainLabelIsReadableAndDNSSafe(t *testing.T) {
-	pattern := regexp.MustCompile(`^[a-z]+-[a-z]+$`)
-	seen := make(map[string]struct{})
-	for i := 0; i < 100; i++ {
-		label := randomDomainLabel()
-		if !pattern.MatchString(label) {
-			t.Fatalf("randomDomainLabel() = %q, want lowercase adjective-noun", label)
+// TestGenerateDomainLabelTiers verifies the tiered fallback generator
+// (requirement 3.5): each attempt band produces the expected, DNS-safe label
+// shape, escalating from a bare common Name to adjective-Name to an opaque
+// random label. generateDomainLabel only reads d.randName, so a zero-value *DB
+// (randName nil) exercises the real generator without opening a database.
+func TestGenerateDomainLabelTiers(t *testing.T) {
+	d := &DB{} // randName nil => real tiered generator
+
+	dnsSafe := func(label string) {
+		t.Helper()
+		if n := len(label); n < 1 || n > 63 {
+			t.Fatalf("label %q length %d outside the DNS label range 1..63", label, n)
 		}
-		if len(label) > 63 {
-			t.Fatalf("randomDomainLabel() length = %d, exceeds DNS label limit: %q", len(label), label)
-		}
-		seen[label] = struct{}{}
 	}
-	if len(seen) == 1 {
-		t.Fatal("randomDomainLabel returned the same label 100 times")
+
+	tiers := []struct {
+		name     string
+		lo, hi   int // attempt range [lo, hi)
+		pattern  *regexp.Regexp
+		wantDesc string
+	}{
+		{"name", 0, bindNameAttempts, regexp.MustCompile(`^[a-z]+$`), "bare lowercase name"},
+		{"adj-name", bindNameAttempts, bindNameAttempts + bindAdjNameAttempts, regexp.MustCompile(`^[a-z]+-[a-z]+$`), "adjective-name"},
+		{"random", bindNameAttempts + bindAdjNameAttempts, bindMaxNameAttempts, regexp.MustCompile(`^[a-z][a-z0-9]*$`), "opaque random label"},
+	}
+
+	for _, tier := range tiers {
+		seen := make(map[string]struct{})
+		for attempt := tier.lo; attempt < tier.hi; attempt++ {
+			for r := 0; r < 100; r++ {
+				label := d.generateDomainLabel(attempt)
+				if !tier.pattern.MatchString(label) {
+					t.Fatalf("tier %s attempt %d: label %q, want %s", tier.name, attempt, label, tier.wantDesc)
+				}
+				dnsSafe(label)
+				seen[label] = struct{}{}
+			}
+		}
+		if len(seen) == 1 {
+			t.Fatalf("tier %s produced a single constant label across all draws", tier.name)
+		}
 	}
 }
 

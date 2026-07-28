@@ -13,16 +13,34 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// Tunables for the "quick start" default-domain binding. The values are small
-// on purpose: the DSN already carries busy_timeout(5000), so the driver's own
-// busy handler absorbs the vast majority of write-lock contention before ever
-// surfacing SQLITE_BUSY; the retry loop here is a bounded belt-and-suspenders
-// layer on top (requirement 3.5). Name collisions are handled by the same
-// bounded regenerate path used for concurrent allocations.
+// Tunables for the "quick start" default-domain binding. The busy values are
+// small on purpose: the DSN already carries busy_timeout(5000), so the driver's
+// own busy handler absorbs the vast majority of write-lock contention before
+// ever surfacing SQLITE_BUSY; the retry loop here is a bounded
+// belt-and-suspenders layer on top (requirement 3.5).
+//
+// Name collisions are handled by a bounded, tiered regenerate path that gives up
+// readability for collision-resistance only as far as each attempt forces it
+// (requirement 3.5), trading length, readability, and duplicate rate against one
+// another:
+//   - tier 1 — a bare common Name ("fox"): shortest and most readable, but drawn
+//     from a small word list, so only a few tries before escalating;
+//   - tier 2 — an adjective-Name ("brave-fox"): a much larger space at a modest
+//     length cost, so it gets the most tries;
+//   - tier 3 — an opaque random label: an effectively collision-free last resort
+//     that guarantees the loop terminates even under pathological contention.
+//
+// Each candidate is probed against domain_user's UNIQUE(domain); a collision
+// (RowsAffected==0) advances to the next attempt, escalating tier once a tier's
+// attempt budget is spent.
 const (
-	bindMaxBusyRetries  = 5
-	bindBaseBackoff     = 5 * time.Millisecond
-	bindMaxNameAttempts = 8
+	bindMaxBusyRetries = 5
+	bindBaseBackoff    = 5 * time.Millisecond
+
+	bindNameAttempts    = 3  // tier 1: bare common Name
+	bindAdjNameAttempts = 10 // tier 2: adjective-Name
+	bindRandomAttempts  = 3  // tier 3: opaque random label
+	bindMaxNameAttempts = bindNameAttempts + bindAdjNameAttempts + bindRandomAttempts
 )
 
 // BindDefaultDomainTx implements the "quick start" flow: it guarantees the user
@@ -118,7 +136,7 @@ func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDo
 	// dirtying the savepoint, so we can simply try another label.
 	candidate := ""
 	for i := 0; i < bindMaxNameAttempts; i++ {
-		name := d.generateDomainLabel() + "." + defaultMailDomain
+		name := d.generateDomainLabel(i) + "." + defaultMailDomain
 		res, err := tx.ExecContext(ctx,
 			`INSERT INTO domain_user (domain, lark_id) VALUES (?, ?)
 			 ON CONFLICT(domain) DO NOTHING`,
@@ -218,21 +236,44 @@ func (d *DB) selectDefaultDomain(ctx context.Context, q rowQuerier, larkID strin
 	return domain, true, nil
 }
 
-// generateDomainLabel returns the next random subdomain label, using the
-// test-injected generator when present and the readable default otherwise.
-func (d *DB) generateDomainLabel() string {
+// generateDomainLabel returns the subdomain label to try on the given 0-based
+// attempt. Tests inject d.randName to force deterministic labels/collisions,
+// bypassing the tiering; in normal operation the attempt index selects the tier
+// (see the bind*Attempts constants), escalating from a short, readable Name
+// toward an opaque random label as earlier candidates collide. The petname
+// package maintains substantially larger word lists than would be practical to
+// duplicate here; the domain_user unique constraint and the caller's regenerate
+// loop remain the source of truth for collisions.
+func (d *DB) generateDomainLabel(attempt int) string {
 	if d.randName != nil {
 		return d.randName()
 	}
-	return randomDomainLabel()
+	switch {
+	case attempt < bindNameAttempts:
+		return petname.Name() // tier 1: "fox"
+	case attempt < bindNameAttempts+bindAdjNameAttempts:
+		return petname.Generate(2, "-") // tier 2: "brave-fox"
+	default:
+		return randomLabel() // tier 3: opaque
+	}
 }
 
-// randomDomainLabel produces a readable, DNS-safe adjective-noun label. The
-// petname package maintains substantially larger word lists than would be
-// practical to duplicate here; the database unique constraint and regeneration
-// loop remain the source of truth for collisions.
-func randomDomainLabel() string {
-	return petname.Generate(2, "-")
+// randomLabel produces an opaque, DNS-safe label for the final generation tier:
+// a leading letter followed by lowercase alphanumerics. Its ~26*36^11 space
+// makes a collision astronomically unlikely, so it is the guaranteed
+// terminating fallback once the readable tiers are exhausted.
+func randomLabel() string {
+	const (
+		letters = "abcdefghijklmnopqrstuvwxyz"
+		alnum   = "abcdefghijklmnopqrstuvwxyz0123456789"
+		length  = 12
+	)
+	b := make([]byte, length)
+	b[0] = letters[mrand.IntN(len(letters))]
+	for i := 1; i < length; i++ {
+		b[i] = alnum[mrand.IntN(len(alnum))]
+	}
+	return string(b)
 }
 
 // isBusyErr reports whether err is a SQLite busy/locked condition worth retrying.
