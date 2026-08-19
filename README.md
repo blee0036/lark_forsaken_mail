@@ -321,9 +321,9 @@ ls -l ./data/mail.db
 - **TOKEN 密钥**：为 Worker 配置 `TOKEN`（Worker Secret）与 D1 绑定 `DB`。
 - **`POST /upload`**：请求头 `Authorization: Bearer <TOKEN>`；请求体为原始 HTML。成功返回 `{ "uuid": "...", "success": true }`。鉴权失败返回 `401`。
 - **`GET /mail/<uuid>`**：返回存储的 HTML。缺 `uuid` → `400`；非法 / 未命中 → `404`。
-- **7 天清理**：定时触发器删除 `createTime` 早于 7 天的记录。
+- **定时清理**：定时触发器删除 `createTime` 早于 `DELETE_MAIL_DAYS` 天（Worker 环境变量，可选）的记录；未设置或非正数时默认 **7 天**。
 - **安全隔离响应头**（`/mail/<uuid>`）：
-  - `Content-Security-Policy: sandbox; default-src 'none'; img-src * data:; style-src 'unsafe-inline'`（沙箱化，禁脚本 / 禁表单，仅允许图片与内联样式）
+  - `Content-Security-Policy: sandbox allow-top-navigation-by-user-activation allow-popups; default-src 'none'; img-src * data:; style-src 'unsafe-inline'`（沙箱化，禁脚本 / 禁表单；允许用户点击触发的页面跳转与 `target="_blank"` 弹出新标签页，仅允许图片与内联样式）
   - `X-Content-Type-Options: nosniff`
   - `Referrer-Policy: no-referrer`
 

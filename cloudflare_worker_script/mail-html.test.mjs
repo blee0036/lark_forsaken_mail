@@ -319,7 +319,7 @@ describe('鉴权 (auth)', () => {
 });
 
 describe('清理 (cleanup)', () => {
-    it('deletes rows older than 7 days using a (now - 7d) cutoff', async () => {
+    it('deletes rows older than 7 days using a (now - 7d) cutoff when DELETE_MAIL_DAYS is unset', async () => {
         const db = new FakeD1();
         const now = Date.now();
         const oldId = crypto.randomUUID();
@@ -327,7 +327,7 @@ describe('清理 (cleanup)', () => {
         db.seed(oldId, '<old/>', now - 8 * ONE_DAY_MS); // expired (8 days old)
         db.seed(freshId, '<fresh/>', now - 1 * ONE_DAY_MS); // kept (1 day old)
 
-        const env = { DB: db, TOKEN: VALID_TOKEN };
+        const env = { DB: db, TOKEN: VALID_TOKEN }; // no DELETE_MAIL_DAYS configured
         const ctx = makeCtx();
 
         const before = Date.now();
@@ -349,6 +349,60 @@ describe('清理 (cleanup)', () => {
         assert.equal(db.rows.has(oldId), false);
         assert.equal(db.rows.has(freshId), true);
     });
+
+    it('honors env.DELETE_MAIL_DAYS when set to a custom retention window', async () => {
+        const db = new FakeD1();
+        const now = Date.now();
+        const THIRTY_DAYS_MS = 30 * ONE_DAY_MS;
+        const oldId = crypto.randomUUID();
+        const freshId = crypto.randomUUID();
+        db.seed(oldId, '<old/>', now - 31 * ONE_DAY_MS); // expired under a 30d policy
+        db.seed(freshId, '<fresh/>', now - 8 * ONE_DAY_MS); // kept (would be expired under the 7d default)
+
+        // Worker env vars/secrets arrive as strings.
+        const env = { DB: db, TOKEN: VALID_TOKEN, DELETE_MAIL_DAYS: '30' };
+        const ctx = makeCtx();
+
+        const before = Date.now();
+        await worker.scheduled({ scheduledTime: before, cron: '0 0 * * *' }, env, ctx);
+        await ctx.settle();
+        const after = Date.now();
+
+        const deletes = db.deletes();
+        assert.equal(deletes.length, 1);
+        const [cutoff] = deletes[0].args;
+        assert.ok(
+            cutoff >= before - THIRTY_DAYS_MS && cutoff <= after - THIRTY_DAYS_MS,
+            `cutoff ${cutoff} not within [${before - THIRTY_DAYS_MS}, ${after - THIRTY_DAYS_MS}]`,
+        );
+
+        assert.equal(db.rows.has(oldId), false);
+        assert.equal(db.rows.has(freshId), true);
+    });
+
+    it('falls back to the 7-day default when DELETE_MAIL_DAYS is invalid (non-numeric, zero, or negative)', async () => {
+        for (const badValue of ['not-a-number', '0', '-5', '']) {
+            const db = new FakeD1();
+            const now = Date.now();
+            const oldId = crypto.randomUUID();
+            db.seed(oldId, '<old/>', now - 8 * ONE_DAY_MS); // expired under the 7d default
+
+            const env = { DB: db, TOKEN: VALID_TOKEN, DELETE_MAIL_DAYS: badValue };
+            const ctx = makeCtx();
+
+            const before = Date.now();
+            await worker.scheduled({ scheduledTime: before, cron: '0 0 * * *' }, env, ctx);
+            await ctx.settle();
+            const after = Date.now();
+
+            const [cutoff] = db.deletes()[0].args;
+            assert.ok(
+                cutoff >= before - SEVEN_DAYS_MS && cutoff <= after - SEVEN_DAYS_MS,
+                `DELETE_MAIL_DAYS=${JSON.stringify(badValue)}: cutoff ${cutoff} not within 7d default window`,
+            );
+            assert.equal(db.rows.has(oldId), false, `DELETE_MAIL_DAYS=${JSON.stringify(badValue)}: row should be purged under 7d default`);
+        }
+    });
 });
 
 describe('安全头 (security headers)', () => {
@@ -359,12 +413,17 @@ describe('安全头 (security headers)', () => {
         const res = await worker.fetch(req(`/mail/${uuid}`), { DB: db, TOKEN: VALID_TOKEN }, makeCtx());
         assert.equal(res.status, 200);
 
-        // CSP present, sandboxed, and with NO allow-* tokens (blocks scripts + forms).
+        // CSP present and sandboxed. Scripts and forms stay blocked, but
+        // ordinary link clicks must still work (regression test for the "link
+        // clicks do nothing" bug caused by a sandbox with zero allow-* tokens,
+        // which per spec blocks ALL navigation out of the page).
         const csp = res.headers.get('Content-Security-Policy');
         assert.ok(csp, 'Content-Security-Policy header present');
         assert.match(csp, /\bsandbox\b/);
         assert.doesNotMatch(csp, /allow-scripts/);
         assert.doesNotMatch(csp, /allow-forms/);
+        assert.match(csp, /\ballow-top-navigation-by-user-activation\b/);
+        assert.match(csp, /\ballow-popups\b/);
 
         assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
         assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer');

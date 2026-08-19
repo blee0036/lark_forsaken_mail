@@ -4,7 +4,8 @@
 // It backs the optional "view in browser" feature (requirements 12.1-12.5):
 // the bot uploads a mail's raw HTML here (POST /upload) and links the stored
 // document as "<upload_url>/mail/<uuid>" (GET /mail/<uuid>). A scheduled trigger
-// purges documents older than 7 days.
+// purges documents older than env.DELETE_MAIL_DAYS days (default 7 when unset
+// or invalid; see DEFAULT_DELETE_MAIL_DAYS/retentionDays below).
 //
 // D1 schema (create once, out of band):
 //   CREATE TABLE mail_data (id TEXT PRIMARY KEY, data TEXT, createTime INTEGER);
@@ -31,12 +32,24 @@
 
 // Security headers for the /mail/<uuid> HTML response (requirement 12.5).
 //
-// Chosen CSP: `sandbox; default-src 'none'; img-src * data:; style-src 'unsafe-inline'`
-//   - sandbox                : loads the mail as a unique, opaque origin with an
-//                              iframe-style sandbox. With NO allow-* tokens it
-//                              blocks script execution AND form submission
-//                              (no allow-scripts, no allow-forms), plus popups,
-//                              top-navigation, same-origin access, etc.
+// Chosen CSP: `sandbox allow-top-navigation-by-user-activation allow-popups;
+// default-src 'none'; img-src * data:; style-src 'unsafe-inline'`
+//   - sandbox allow-top-navigation-by-user-activation allow-popups
+//                              : loads the mail as a unique, opaque origin with
+//                              an iframe-style sandbox. Script execution and
+//                              form submission stay blocked (no allow-scripts,
+//                              no allow-forms). The two allow-* tokens are the
+//                              minimum needed for ordinary <a href> links in
+//                              the mail body to work: without ANY allow-*
+//                              token, the `sandbox` directive blocks ALL
+//                              navigation out of the page -- even a plain user
+//                              click on a link silently does nothing (this was
+//                              the "clicking the link doesn't navigate" bug).
+//                              allow-top-navigation-by-user-activation permits
+//                              a same-tab link to navigate, but only in
+//                              response to a genuine user gesture (a script
+//                              cannot trigger it); allow-popups permits
+//                              target="_blank" links to open a new tab/window.
 //   - default-src 'none'     : deny every resource type unless re-allowed below
 //                              (defense in depth: also blocks scripts, frames,
 //                              connections, fonts, media, external stylesheets).
@@ -44,11 +57,13 @@
 //                              so mail imagery still renders.
 //   - style-src 'unsafe-inline': allow inline styles only, so mail formatting
 //                              renders (no external stylesheets, no scripts).
-// Net effect: untrusted mail HTML renders with images and inline styling but
-// can neither run JavaScript nor submit forms.
+// Net effect: untrusted mail HTML renders with images and inline styling,
+// user-clicked links navigate normally, but the page can neither run
+// JavaScript nor submit forms nor navigate on its own (without a click).
 const MAIL_VIEW_HEADERS = {
     'Content-Type': 'text/html; charset=utf-8',
-    'Content-Security-Policy': "sandbox; default-src 'none'; img-src * data:; style-src 'unsafe-inline'",
+    'Content-Security-Policy':
+        "sandbox allow-top-navigation-by-user-activation allow-popups; default-src 'none'; img-src * data:; style-src 'unsafe-inline'",
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
 };
@@ -140,10 +155,16 @@ async function handleMailView(uuid, env) {
     }
 }
 
-// handleScheduled purges documents older than 7 days (requirement 12.4).
+// Default retention window (requirement 12.4) when env.DELETE_MAIL_DAYS is
+// absent or invalid.
+const DEFAULT_DELETE_MAIL_DAYS = 7;
+
+// handleScheduled purges documents older than env.DELETE_MAIL_DAYS (falling
+// back to DEFAULT_DELETE_MAIL_DAYS when unset or not a positive number).
 async function handleScheduled(event, env) {
     try {
-        const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        const days = retentionDays(env);
+        const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
         await env.DB
             .prepare('DELETE FROM mail_data WHERE createTime < ?1')
             .bind(cutoff)
@@ -153,6 +174,23 @@ async function handleScheduled(event, env) {
     } catch (error) {
         console.error('delete expire mail failed:', error);
     }
+}
+
+// retentionDays reads env.DELETE_MAIL_DAYS (a Worker var/secret, so it arrives
+// as a string) and returns it as a positive number of days. Missing, non-
+// numeric, or non-positive values fall back to DEFAULT_DELETE_MAIL_DAYS so a
+// misconfiguration can never disable cleanup (e.g. 0/negative -> delete
+// everything) or throw.
+function retentionDays(env) {
+    const raw = env.DELETE_MAIL_DAYS;
+    if (raw === undefined || raw === null || raw === '') {
+        return DEFAULT_DELETE_MAIL_DAYS;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+        return DEFAULT_DELETE_MAIL_DAYS;
+    }
+    return parsed;
 }
 
 // extractBearerToken returns the token from an "Authorization: Bearer <token>"
