@@ -194,7 +194,11 @@ func ParseMail(r io.Reader, maxAttachmentBytes int64, maxAttachments int) (*Pars
 		// An unknown-charset error still yields a usable part (raw bytes), so
 		// process it; only a genuine read error aborts the walk.
 		if err != nil && !message.IsUnknownCharset(err) {
-			logMailError("smtp: error reading mail part: %v", err)
+			// go-message's error can echo the sender's own bytes (a malformed
+			// header line comes back verbatim, CRLF included), so this line and
+			// the two body-read lines below carry it whole in one err=%q field:
+			// nothing in it can end the line or forge a field (Finding F-154).
+			logMailError("smtp: error reading mail part err=%q", err.Error())
 			break
 		}
 
@@ -203,7 +207,7 @@ func ParseMail(r io.Reader, maxAttachmentBytes int64, maxAttachments int) (*Pars
 			contentType := h.Get("Content-Type")
 			body, err := io.ReadAll(part.Body)
 			if err != nil {
-				logMailError("smtp: error reading inline part: %v", err)
+				logMailError("smtp: error reading inline part err=%q", err.Error())
 				continue
 			}
 			if strings.HasPrefix(contentType, "text/html") {
@@ -216,7 +220,7 @@ func ParseMail(r io.Reader, maxAttachmentBytes int64, maxAttachments int) (*Pars
 			contentType := h.Get("Content-Type")
 			body, err := io.ReadAll(part.Body)
 			if err != nil {
-				logMailError("smtp: error reading attachment: %v", err)
+				logMailError("smtp: error reading attachment err=%q", err.Error())
 				continue
 			}
 			// Per-attachment size limit: skip (record metadata) rather than

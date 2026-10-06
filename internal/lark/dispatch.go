@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"unicode"
 
@@ -89,7 +88,9 @@ func (b *Bot) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) (ded
 		return dedup.Committed, nil
 	}
 
-	lang := b.detectLang(ctx, operator, localeFromUserAgent(messageUserAgent(ev)))
+	// The App_ID is this Bot's own b.app.ID — the connection that received the
+	// event — never anything read from the payload (requirements 6.2, 12.7).
+	lang := b.detectLang(ctx, b.app.ID, operator, localeFromUserAgent(messageUserAgent(ev)))
 	cmd := parseCommand(messageText(ev))
 
 	// Requirement 8.6: a recognized command as the first message executes and
@@ -106,21 +107,36 @@ func (b *Bot) onMessage(ctx context.Context, ev *larkim.P2MessageReceiveV1) (ded
 }
 
 // onBotMenu routes a bot custom-menu tap by event_key (requirements 7.1, 17.1).
-// The operator is the tapping user's open_id. An empty or unrecognized event_key
-// is ignored safely (requirements 17.1, 17.5) — untrusted input never routes to a
-// guessed action. Menu events carry no locale, so detectLang falls back to
-// default_lang without a DB write (requirement 9.3).
+// The operator is the tapping user's open_id. The administrator broadcast key is
+// routed to menuSendAll (requirements 10.6, 10.17); the five navigation keys are
+// routed through menuAction; an empty or unrecognized event_key is ignored safely
+// (requirements 17.1, 17.5) — untrusted input never routes to a guessed action.
+// Menu events carry no locale, so detectLang falls back to default_lang without a
+// DB write (requirement 9.3).
 func (b *Bot) onBotMenu(ctx context.Context, ev *larkapplication.P2BotMenuV6) (dedup.Outcome, error) {
 	operator := menuOperator(ev)
 	if operator == "" {
 		return dedup.Committed, nil
 	}
-	action, ok := menuAction(menuEventKey(ev))
+	eventKey := menuEventKey(ev)
+	// App_ID from this Bot's connection, never from the menu event_key
+	// (requirements 6.2, 12.7). Resolved before the dispatch so both the
+	// navigation and the broadcast branch share one resolution.
+	lang := b.detectLang(ctx, b.app.ID, operator, "")
+	// The broadcast entry is consulted FIRST: it is not a navigation action and
+	// must run the broadcast judgement order instead of a card action
+	// (requirements 10.6, 10.17). menuAction reports this key as unknown, which
+	// is why an unrouted broadcast key used to be swallowed here.
+	if isBroadcastMenuKey(eventKey) {
+		// A menu tap carries no text, so the bare tap reaches the usage hint
+		// after ① and ② have already run (requirement 8.3).
+		return b.menuSendAll(ctx, operator, lang, "")
+	}
+	action, ok := menuAction(eventKey)
 	if !ok {
 		// Unknown / empty event_key: safe ignore (requirement 17.1 / 17.5).
 		return dedup.Committed, nil
 	}
-	lang := b.detectLang(ctx, operator, "")
 
 	switch action {
 	case actionQuickStart:
@@ -166,7 +182,10 @@ func (b *Bot) onCardAction(ctx context.Context, ev *callback.CardActionTriggerEv
 		// No identifiable operator and no one to toast: safe no-op.
 		return nil, dedup.Committed, nil
 	}
-	lang := b.detectLang(ctx, operator, "") // card callbacks carry no locale (requirement 9.3)
+	// App_ID from this Bot's connection, never from the callback value /
+	// form_value (requirements 6.2, 12.7). Card callbacks carry no locale, so
+	// detectLang falls back to default_lang (requirement 9.3).
+	lang := b.detectLang(ctx, b.app.ID, operator, "")
 
 	v, ok := decodeCardValue(ev)
 	if !ok || strings.TrimSpace(v.Action) == "" {
@@ -300,7 +319,7 @@ func updateCard(cardJSON string, err error) (*callback.CardActionTriggerResponse
 // operator has no bound domains yet (requirement 7.2). A DB read failure is
 // retryable.
 func (b *Bot) sendWelcome(ctx context.Context, operator, lang string) (dedup.Outcome, error) {
-	domains, err := b.io.GetUserDomains(ctx, operator)
+	domains, err := b.io.GetUserDomains(ctx, b.app.ID, operator)
 	if err != nil {
 		return b.backendError(operator, err)
 	}
@@ -317,7 +336,7 @@ func (b *Bot) sendWelcome(ctx context.Context, operator, lang string) (dedup.Out
 // the in-place UPDATE path (onCardAction my_domains / domains_page). The error is
 // returned raw so each caller maps it to its own outcome.
 func (b *Bot) domainsCardJSON(ctx context.Context, operator, lang string, page int) (string, error) {
-	domains, err := b.io.GetUserDomains(ctx, operator)
+	domains, err := b.io.GetUserDomains(ctx, b.app.ID, operator)
 	if err != nil {
 		return "", err
 	}
@@ -358,15 +377,17 @@ func (b *Bot) blockListCardJSON(ctx context.Context, operator, lang, category st
 }
 
 // blockedEntries reads the operator's blocked entries for a category through the
-// UI-facing (error-propagating) io readers.
+// UI-facing (error-propagating) io readers. Every read is scoped to the User_Key
+// (b.app.ID, operator), so one App's list can never be read under another App
+// (requirements 12.6, 12.7).
 func (b *Bot) blockedEntries(ctx context.Context, operator, category string) ([]string, error) {
 	switch category {
 	case blockCatDomains:
-		return b.io.GetBlockedDomains(ctx, operator)
+		return b.io.GetBlockedDomains(ctx, b.app.ID, operator)
 	case blockCatSenders:
-		return b.io.GetBlockedSenders(ctx, operator)
+		return b.io.GetBlockedSenders(ctx, b.app.ID, operator)
 	case blockCatReceivers:
-		return b.io.GetBlockedReceivers(ctx, operator)
+		return b.io.GetBlockedReceivers(ctx, b.app.ID, operator)
 	default:
 		return nil, fmt.Errorf("lark: unknown block category %q", category)
 	}
@@ -394,21 +415,31 @@ func (b *Bot) showLang(ctx context.Context, operator, lang string) (dedup.Outcom
 // Mutating card actions (return a Toast)
 // ---------------------------------------------------------------------------
 
-// doQuickStart runs the quick-start flow: it creates (or idempotently returns)
-// the operator's default routable domain — allocated under cfg.DefaultMailDomain
-// — and yields the confirmation text (requirement 3.5). A DB failure is
-// retryable (BindDefault is idempotent).
+// doQuickStart runs the quick-start flow for the User_Key (b.app.ID, operator):
+// it creates (or idempotently returns) that user's default routable domain —
+// allocated under THIS App's own default_mail_domain, which io.BindDefault
+// resolves from the App_ID we pass (requirement 6.7) — and yields the
+// confirmation text (requirement 3.5).
+//
+// Every failure is Aborted with the raw cause wrapped, so no success receipt is
+// ever shown (requirements 6.11, 6.14) and the platform re-delivers into the
+// idempotent BindDefault. That covers the exhausted-candidate case
+// (appio.ErrDefaultDomainUnavailable, requirement 6.12) and the two
+// unreachable-by-construction cases — appio.ErrAppNotConfigured (we always pass
+// the Bot's own configured App_ID) and appio.ErrDomainOwnershipMismatch — which
+// stay named in the wrapped error for the log instead of being mistaken for a
+// success.
 //
 // The confirmation uses toast_bound_default, NOT the toast_bound variant used by
-// manual binds: a default domain lives under cfg.DefaultMailDomain, whose DNS
-// (including the wildcard MX pointing at cfg.MailDomain) is the service
-// operator's responsibility. Telling the user to add an MX record for a domain
-// they do not control would be wrong, so the MX hint — and with it cfg.MailDomain
-// — is deliberately absent here (requirement 3.7).
+// manual binds: a default domain lives under this App's default_mail_domain,
+// whose DNS (including the wildcard MX pointing at the App's mail_domain) is the
+// service operator's responsibility. Telling the user to add an MX record for a
+// domain they do not control would be wrong, so the MX hint — and with it
+// b.app.MailDomain — is deliberately absent here (requirement 3.7).
 func (b *Bot) doQuickStart(ctx context.Context, operator, lang string) (string, dedup.Outcome, error) {
-	domain, err := b.io.BindDefault(ctx, operator)
+	domain, err := b.io.BindDefault(ctx, b.app.ID, operator)
 	if err != nil {
-		return "", dedup.Aborted, fmt.Errorf("lark: quick start for %s: %w", operator, err)
+		return "", dedup.Aborted, fmt.Errorf("lark: app %s quick start for %s: %w", b.app.ID, operator, err)
 	}
 	return i18n.Tf("toast_bound_default", lang, domain, domain), dedup.Committed, nil
 }
@@ -416,13 +447,18 @@ func (b *Bot) doQuickStart(ctx context.Context, operator, lang string) (string, 
 // cardBind binds the domain typed into the bind form (requirements 3.1, 3.2,
 // 3.3, 7.4). An empty / invalid domain is a deterministic rejection (toast, no
 // write); a cross-user collision reports the domain is taken; any other DB error
-// is retryable. The success toast shows cfg.MailDomain purely as the MX-record
-// target the user must point their own domain at.
+// is retryable. The bind is keyed on the User_Key (b.app.ID, operator), and the
+// collision case covers the same open_id under a different App_ID as well
+// (requirement 6.5).
+//
+// The success toast shows THIS App's own b.app.MailDomain — not the Global_Config
+// mirror, which is only the SMTP greeting host — purely as the MX-record target
+// the user must point their own domain at (requirements 6.9, 7.1).
 func (b *Bot) cardBind(ctx context.Context, operator, lang, rawDomain string) (*callback.CardActionTriggerResponse, dedup.Outcome, error) {
 	if strings.TrimSpace(rawDomain) == "" {
 		return cardToast(toastError, i18n.T("toast_domain_invalid", lang)), dedup.Committed, nil
 	}
-	domain, err := b.io.Bind(ctx, operator, rawDomain)
+	domain, err := b.io.Bind(ctx, b.app.ID, operator, rawDomain)
 	if err != nil {
 		switch {
 		case errors.Is(err, appio.ErrInvalidDomain):
@@ -430,27 +466,29 @@ func (b *Bot) cardBind(ctx context.Context, operator, lang, rawDomain string) (*
 		case errors.Is(err, db.ErrDomainBoundToOther):
 			return cardToast(toastError, i18n.T("toast_domain_already_other", lang)), dedup.Committed, nil
 		default:
-			return nil, dedup.Aborted, fmt.Errorf("lark: card bind for %s: %w", operator, err)
+			return nil, dedup.Aborted, fmt.Errorf("lark: app %s card bind for %s: %w", b.app.ID, operator, err)
 		}
 	}
-	return cardToast(toastSuccess, i18n.Tf("toast_bound", lang, domain, b.cfg.MailDomain, domain)), dedup.Committed, nil
+	return cardToast(toastSuccess, i18n.Tf("toast_bound", lang, domain, b.app.MailDomain, domain)), dedup.Committed, nil
 }
 
 // cardDismissYes confirms an unbind. It re-verifies ownership before deleting by
-// using the ownership-scoped io.RemoveDomain: removed == false means the domain
-// is not bound to this operator, so nothing is deleted and the operator is told
-// "not yours" — a user can never unbind another user's domain (requirement 17.3).
+// using the ownership-scoped io.RemoveDomain, whose delete is scoped to the full
+// User_Key (b.app.ID, operator): removed == false means the domain is not bound
+// to this operator IN THIS App — it may not exist, or belong to another App_ID,
+// or to another open_id — so nothing is deleted and the operator is told "not
+// yours" without disclosing the owner (requirements 7.1, 7.6, 17.3).
 func (b *Bot) cardDismissYes(ctx context.Context, operator, lang, rawDomain string) (*callback.CardActionTriggerResponse, dedup.Outcome, error) {
 	domain := strings.TrimSpace(rawDomain)
 	if domain == "" {
 		return cardToast(toastError, i18n.T("toast_action_unavailable", lang)), dedup.Committed, nil
 	}
-	removed, err := b.io.RemoveDomain(ctx, operator, domain)
+	removed, err := b.io.RemoveDomain(ctx, b.app.ID, operator, domain)
 	if err != nil {
 		if errors.Is(err, appio.ErrInvalidDomain) {
 			return cardToast(toastError, i18n.T("toast_domain_invalid", lang)), dedup.Committed, nil
 		}
-		return nil, dedup.Aborted, fmt.Errorf("lark: card dismiss for %s: %w", operator, err)
+		return nil, dedup.Aborted, fmt.Errorf("lark: app %s card dismiss for %s: %w", b.app.ID, operator, err)
 	}
 	if !removed {
 		return cardToast(toastError, i18n.T("toast_domain_not_yours", lang)), dedup.Committed, nil
@@ -461,13 +499,15 @@ func (b *Bot) cardDismissYes(ctx context.Context, operator, lang, rawDomain stri
 // cardSetLang persists an explicit language choice as a MANUAL preference (which
 // overrides an auto-detected value) and confirms in the newly chosen language
 // (requirement 9.4). An unrecognized language code is rejected without writing.
+// The write is keyed on the User_Key (b.app.ID, operator), so the same open_id's
+// language under any other App_ID is untouched (requirement 12.7).
 func (b *Bot) cardSetLang(ctx context.Context, operator, lang, rawLang string) (*callback.CardActionTriggerResponse, dedup.Outcome, error) {
 	code, ok := normalizeLangArg(rawLang)
 	if !ok {
 		return cardToast(toastError, i18n.T("err_invalid_args", lang)), dedup.Committed, nil
 	}
-	if err := b.io.SetUserLang(ctx, operator, code, db.LangSourceManual); err != nil {
-		return nil, dedup.Aborted, fmt.Errorf("lark: card set lang for %s: %w", operator, err)
+	if err := b.io.SetUserLang(ctx, b.app.ID, operator, code, db.LangSourceManual); err != nil {
+		return nil, dedup.Aborted, fmt.Errorf("lark: app %s card set lang for %s: %w", b.app.ID, operator, err)
 	}
 	return cardToast(toastSuccess, i18n.T("lang_set", code)), dedup.Committed, nil
 }
@@ -483,9 +523,11 @@ func (b *Bot) cardCancel(ctx context.Context, operator, lang string) (*callback.
 }
 
 // blockFunc / unblockFunc match the io block / remove-block method signatures so
-// the three sender/domain/receiver variants share one card handler each.
-type blockFunc func(ctx context.Context, larkID, rawTarget string) (string, error)
-type unblockFunc func(ctx context.Context, larkID, rawTarget string) (bool, error)
+// the three sender/domain/receiver variants share one card handler each. The
+// App_ID sits right after ctx, exactly as in the io layer, so a handler cannot
+// call one of these without supplying it (requirements 12.6, 12.7).
+type blockFunc func(ctx context.Context, appID, larkID, rawTarget string) (string, error)
+type unblockFunc func(ctx context.Context, appID, larkID, rawTarget string) (bool, error)
 
 // cardBlock blocks a target (sender / domain) from a mail-card button
 // (requirements 6.3, 6.5). An empty target is a safe no-op; an invalid format is
@@ -495,12 +537,12 @@ func (b *Bot) cardBlock(ctx context.Context, operator, lang, rawTarget string, b
 	if target == "" {
 		return cardToast(toastError, i18n.T("toast_action_unavailable", lang)), dedup.Committed, nil
 	}
-	normalized, err := block(ctx, operator, target)
+	normalized, err := block(ctx, b.app.ID, operator, target)
 	if err != nil {
 		if errors.Is(err, appio.ErrInvalidTarget) {
 			return cardToast(toastError, i18n.T(invalidKey, lang)), dedup.Committed, nil
 		}
-		return nil, dedup.Aborted, fmt.Errorf("lark: card block for %s: %w", operator, err)
+		return nil, dedup.Aborted, fmt.Errorf("lark: app %s card block for %s: %w", b.app.ID, operator, err)
 	}
 	return cardToast(toastSuccess, i18n.Tf("toast_blocked", lang, normalized)), dedup.Committed, nil
 }
@@ -514,11 +556,11 @@ func (b *Bot) cardUnblock(ctx context.Context, operator, lang, rawTarget string,
 	if target == "" {
 		return cardToast(toastError, i18n.T("toast_action_unavailable", lang)), dedup.Committed, nil
 	}
-	if _, err := unblock(ctx, operator, target); err != nil {
+	if _, err := unblock(ctx, b.app.ID, operator, target); err != nil {
 		if errors.Is(err, appio.ErrInvalidTarget) {
 			return cardToast(toastError, i18n.T(invalidKey, lang)), dedup.Committed, nil
 		}
-		return nil, dedup.Aborted, fmt.Errorf("lark: card unblock for %s: %w", operator, err)
+		return nil, dedup.Aborted, fmt.Errorf("lark: app %s card unblock for %s: %w", b.app.ID, operator, err)
 	}
 	return cardToast(toastSuccess, i18n.Tf("toast_unblocked", lang, target)), dedup.Committed, nil
 }
@@ -540,9 +582,15 @@ func (b *Bot) cardUnblock(ctx context.Context, operator, lang, rawTarget string,
 // A DB read error is treated as "no usable preference" and falls through to the
 // locale / default path without surfacing an error (language selection must
 // never fail an interaction).
-func (b *Bot) detectLang(ctx context.Context, operator, rawLocale string) string {
+//
+// appID is the App_ID of the connection that received the event (the caller
+// always passes b.app.ID), so both the read and the auto-persist are keyed on the
+// User_Key (appID, operator): the same open_id under another App_ID resolves an
+// independent language and is never written by this call (requirements 9.2,
+// 12.7). The fallback default_lang stays a Global_Config value.
+func (b *Bot) detectLang(ctx context.Context, appID, operator, rawLocale string) string {
 	if operator != "" {
-		if lang, _, found, err := b.io.GetUserLang(ctx, operator); err == nil && found && lang != "" {
+		if lang, _, found, err := b.io.GetUserLang(ctx, appID, operator); err == nil && found && lang != "" {
 			return lang
 		}
 	}
@@ -550,8 +598,8 @@ func (b *Bot) detectLang(ctx context.Context, operator, rawLocale string) string
 		if operator != "" {
 			// Best-effort auto persist; a failure only means we skip caching the
 			// inferred locale, never that we fail the interaction.
-			if err := b.io.SetUserLang(ctx, operator, code, db.LangSourceAuto); err != nil {
-				log.Printf("lark: persist auto locale %q for %s failed: %v", code, operator, err)
+			if err := b.io.SetUserLang(ctx, appID, operator, code, db.LangSourceAuto); err != nil {
+				b.logf("persist auto locale %q for %s failed: %v", code, operator, err)
 			}
 		}
 		return code

@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/emersion/go-message"
 	gomail "github.com/emersion/go-message/mail"
 	"golang.org/x/text/encoding/simplifiedchinese"
+
+	"lark-forsaken-mail/internal/testutil"
 )
 
 // buildMultipart builds a valid multipart/mixed message with a single text body
@@ -378,5 +383,301 @@ func TestParseMailBoundedSegmentCount(t *testing.T) {
 	// segment bound, so every surviving attachment is intact (never truncated).
 	if len(parsed.Skipped) != 0 {
 		t.Errorf("Skipped = %d, want 0 (generous limits; only the segment bound applies)", len(parsed.Skipped))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Finding F-154: the parse-error lines carry go-message's error as one field
+// ---------------------------------------------------------------------------
+
+// t154Site is one of ParseMail's three parse-error lines, named by the message
+// text in front of its err field.
+type t154Site string
+
+const (
+	t154SitePart       t154Site = "smtp: error reading mail part"
+	t154SiteInline     t154Site = "smtp: error reading inline part"
+	t154SiteAttachment t154Site = "smtp: error reading attachment"
+)
+
+// t154Sites are the three lines; every one of them must be produced by some
+// sample.
+var t154Sites = []t154Site{t154SitePart, t154SiteInline, t154SiteAttachment}
+
+// t154Forged is the App_ID the hostile samples forge. A mail is parsed before it
+// is routed to any App, so these process-level lines must carry no `app` key at
+// all, least of all one the sender wrote.
+const t154Forged = "victim"
+
+// t154Boundary is the multipart boundary of every sample mail.
+const t154Boundary = "t154-boundary"
+
+// t154Mail wraps part (a raw MIME part: its header lines, the blank line and its
+// body) into a multipart/mixed mail whose first part is a well-formed text body,
+// so the walk reaches the hostile part after one good part.
+func t154Mail(part string) string {
+	return "From: sender@ext.t154.test\r\n" +
+		"To: rcpt@t154.test\r\n" +
+		"Subject: t154\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"" + t154Boundary + "\"\r\n" +
+		"\r\n" +
+		"--" + t154Boundary + "\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n" +
+		"\r\n" +
+		"the good part\r\n" +
+		"--" + t154Boundary + "\r\n" +
+		part + "\r\n" +
+		"--" + t154Boundary + "--\r\n"
+}
+
+// t154Sample is one hostile part and the parse-error line it must produce.
+type t154Sample struct {
+	name string
+	site t154Site
+	part string
+	// echoes, when set, is text go-message's error must contain: the proof that
+	// the error really carries the sender's bytes.
+	echoes string
+	// file is the Content-Disposition file name go-message must decode for the
+	// failing part ("" when it has none): the proof that its forged header was
+	// read.
+	file string
+}
+
+// t154Samples are the hostile parts, at least one per parse-error line.
+//
+// The header samples make go-message echo the sender's own bytes in its error:
+// a line without a colon (verbatim, CRLF included, and when folded with a line
+// break in the middle that starts a second physical log line), a first line
+// that starts with whitespace, a key with a space in it, and an unknown transfer
+// encoding (echoed %q-quoted, so the error carries quotes). Every one of them
+// forges `app=victim` amid whitespace.
+//
+// The body samples fail while a part's body is decoded. Their errors are the
+// decoders' fixed texts (the quoted-printable one carries quotes and escaped
+// CR / LF, which as bare text reads as a field with an empty key), and their
+// well-formed headers forge the same key in a Content-Type name, a file name and
+// a header of their own; none of it may reach the line.
+var t154Samples = []t154Sample{
+	{
+		name: "header line without a colon",
+		site: t154SitePart,
+		part: "Content-Type: text/plain\r\n" +
+			"x app=" + t154Forged + " y\r\n" +
+			"\r\n" +
+			"body",
+		echoes: "x app=" + t154Forged + " y\r\n",
+	},
+	{
+		name: "header line without a colon folded onto a second line",
+		site: t154SitePart,
+		part: "x app=" + t154Forged + "\r\n" +
+			"\tapp=" + t154Forged + "2 y\r\n" +
+			"\r\n" +
+			"body",
+		echoes: "x app=" + t154Forged + "\r\n\tapp=" + t154Forged + "2 y\r\n",
+	},
+	{
+		name: "first header line starting with whitespace",
+		site: t154SitePart,
+		part: " app=" + t154Forged + " y\r\n" +
+			"Content-Type: text/plain\r\n" +
+			"\r\n" +
+			"body",
+		echoes: " app=" + t154Forged + " y",
+	},
+	{
+		name: "header key with a space in it",
+		site: t154SitePart,
+		part: "app=" + t154Forged + " y: z\r\n" +
+			"\r\n" +
+			"body",
+		echoes: "app=" + t154Forged + " y",
+	},
+	{
+		name: "unknown transfer encoding",
+		site: t154SitePart,
+		part: "Content-Type: application/octet-stream\r\n" +
+			"Content-Transfer-Encoding: x app=" + t154Forged + " \"y\"\r\n" +
+			"\r\n" +
+			"body",
+		echoes: strconv.Quote("x app=" + t154Forged + " \"y\""),
+	},
+	{
+		name: "inline quoted-printable body with stray bytes after a soft line break",
+		site: t154SiteInline,
+		part: "Content-Type: text/plain; charset=utf-8; name=\"x app=" + t154Forged + " y.txt\"\r\n" +
+			"Content-Disposition: inline; filename=\"x app=" + t154Forged + " y.txt\"\r\n" +
+			"Content-Transfer-Encoding: quoted-printable\r\n" +
+			"X-T154: app=" + t154Forged + " y\r\n" +
+			"\r\n" +
+			"abc=\r\r\n" +
+			"def",
+		echoes: strconv.Quote("\r\r\n"),
+		file:   "x app=" + t154Forged + " y.txt",
+	},
+	{
+		name: "inline base64 body with an illegal byte",
+		site: t154SiteInline,
+		part: "Content-Type: text/plain; charset=utf-8; name=\"x app=" + t154Forged + " y.txt\"\r\n" +
+			"Content-Disposition: inline; filename=\"x app=" + t154Forged + " y.txt\"\r\n" +
+			"Content-Transfer-Encoding: base64\r\n" +
+			"X-T154: app=" + t154Forged + " y\r\n" +
+			"\r\n" +
+			"QUJD*REVG",
+		file: "x app=" + t154Forged + " y.txt",
+	},
+	{
+		name: "attachment base64 body with an illegal byte",
+		site: t154SiteAttachment,
+		part: "Content-Type: application/octet-stream; name=\"x app=" + t154Forged + " y.bin\"\r\n" +
+			"Content-Disposition: attachment; filename=\"x app=" + t154Forged + " y.bin\"\r\n" +
+			"Content-Transfer-Encoding: base64\r\n" +
+			"X-T154: app=" + t154Forged + " y\r\n" +
+			"\r\n" +
+			"QUJD*REVG",
+		file: "x app=" + t154Forged + " y.bin",
+	},
+	{
+		name: "attachment quoted-printable body with stray bytes after a soft line break",
+		site: t154SiteAttachment,
+		part: "Content-Type: application/octet-stream; name=\"x app=" + t154Forged + " y.bin\"\r\n" +
+			"Content-Disposition: attachment; filename=\"x app=" + t154Forged + " y.bin\"\r\n" +
+			"Content-Transfer-Encoding: quoted-printable\r\n" +
+			"X-T154: app=" + t154Forged + " y\r\n" +
+			"\r\n" +
+			"abc=\r\r\n" +
+			"def",
+		echoes: strconv.Quote("\r\r\n"),
+		file:   "x app=" + t154Forged + " y.bin",
+	},
+}
+
+// t154Reference is what go-message itself reports for a sample mail: the first
+// error ParseMail's walk meets, the line that logs it, and the failing part's
+// Content-Disposition file name.
+type t154Reference struct {
+	site t154Site
+	err  string
+	file string
+}
+
+// t154GoMessageError walks raw with go-message the way ParseMail does (the same
+// reader, the same tolerance for unknown charsets, the same part bound) and
+// returns the first error that walk meets: NextPart's, which the "mail part"
+// line logs, or that of reading a part's body, which the "inline part" or
+// "attachment" line logs by the part's header type. The judged err field must
+// equal it byte for byte, so the test never spells go-message's texts out.
+func t154GoMessageError(t *testing.T, raw string) t154Reference {
+	t.Helper()
+	mr, err := gomail.CreateReader(strings.NewReader(raw))
+	if err != nil && !message.IsUnknownCharset(err) {
+		t.Fatalf("fixture: go-message cannot open the sample mail: %v", err)
+	}
+	defer mr.Close()
+	for i := 0; i < maxParts; i++ {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil && !message.IsUnknownCharset(err) {
+			return t154Reference{site: t154SitePart, err: err.Error()}
+		}
+		_, berr := io.ReadAll(part.Body)
+		if berr == nil {
+			continue
+		}
+		switch h := part.Header.(type) {
+		case *gomail.InlineHeader:
+			_, params, _ := h.ContentDisposition()
+			return t154Reference{site: t154SiteInline, err: berr.Error(), file: params["filename"]}
+		case *gomail.AttachmentHeader:
+			_, params, _ := h.ContentDisposition()
+			return t154Reference{site: t154SiteAttachment, err: berr.Error(), file: params["filename"]}
+		}
+	}
+	t.Fatalf("fixture: go-message walks the sample mail without an error")
+	return t154Reference{}
+}
+
+// TestParseMailErrorLinesQuoteTheGoMessageError pins Finding F-154 on ParseMail's
+// three parse-error lines ("error reading mail part", "... inline part",
+// "... attachment"). They are process-level, because the single SMTP listener
+// parses a mail before it is routed to any App, and they write go-message's
+// error, whose text can echo the sender's own bytes: written as bare text, a
+// part header line `x app=victim y` became an `app` field of the line, and a
+// folded one started a second physical line.
+//
+// Every sample mail must produce exactly one entry, of the expected line, that
+// is one physical line (no CR, no LF), reads back with zero
+// ParseLogFieldsStrict anomalies, parses out no `app` key and no field but err,
+// and whose err value is exactly the error go-message returns for the same
+// bytes (t154GoMessageError). logMailError writes at most one line per five
+// seconds; its clock is reset before each mail, so every sample logs
+// deterministically and without sleeping, and it is restored afterwards.
+func TestParseMailErrorLinesQuoteTheGoMessageError(t *testing.T) {
+	logs := testutil.CaptureLogs(t)
+	prev := lastMailErrorLog.Load()
+	t.Cleanup(func() { lastMailErrorLog.Store(prev) })
+
+	reached := make(map[t154Site]int, len(t154Sites))
+	for _, s := range t154Samples {
+		t.Run(s.name, func(t *testing.T) {
+			raw := t154Mail(s.part)
+			ref := t154GoMessageError(t, raw)
+			if ref.site != s.site {
+				t.Fatalf("fixture: go-message fails the sample at the %q line, want the %q line (error %q)",
+					ref.site, s.site, ref.err)
+			}
+			if s.echoes != "" && !strings.Contains(ref.err, s.echoes) {
+				t.Fatalf("fixture: go-message's error %q does not echo %q", ref.err, s.echoes)
+			}
+			if ref.file != s.file {
+				t.Fatalf("fixture: go-message decodes the failing part's file name as %q, want %q", ref.file, s.file)
+			}
+
+			lastMailErrorLog.Store(0) // the limiter's clock: this mail logs now
+			logs.Reset()
+			if _, err := ParseMail(strings.NewReader(raw), 1<<20, 20); err != nil {
+				t.Fatalf("ParseMail: %v", err)
+			}
+			entries := logs.Entries()
+			if len(entries) != 1 {
+				t.Fatalf("captured %d log entries, want exactly one: %q", len(entries), entries)
+			}
+			entry := entries[0]
+			if !strings.HasPrefix(entry, string(s.site)) {
+				t.Fatalf("the captured entry is not the %q line: %q", s.site, entry)
+			}
+			reached[s.site]++
+
+			if strings.ContainsAny(entry, "\r\n") {
+				t.Errorf("the line spans more than one physical line: %q", entry)
+			}
+			if _, anomalies := testutil.ParseLogFieldsStrict(entry); len(anomalies) != 0 {
+				t.Errorf("the line has %d field anomalies %v, want 0: %q", len(anomalies), anomalies, entry)
+			}
+			multi := testutil.ParseLogFieldsMulti(entry)
+			if apps, ok := multi["app"]; ok {
+				t.Errorf("the line parses out app=%q, want no app key on a process-level line: %q", apps, entry)
+			}
+			if got := multi["err"]; len(got) != 1 || got[0] != ref.err {
+				t.Errorf("the line parses out err=%q, want exactly go-message's error %q: %q", got, ref.err, entry)
+			}
+			if len(multi) != 1 {
+				keys := make([]string, 0, len(multi))
+				for k := range multi {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				t.Errorf("the line parses out the fields %q, want err alone: %q", keys, entry)
+			}
+		})
+	}
+	for _, site := range t154Sites {
+		if reached[site] == 0 {
+			t.Errorf("no sample produced the %q line", site)
+		}
 	}
 }

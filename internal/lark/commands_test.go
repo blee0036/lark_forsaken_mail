@@ -21,11 +21,26 @@ import (
 // These tests exercise the text-command layer (requirement 8) directly at the
 // runCommand / parseCommand level, bypassing the event lifecycle + dedup guard
 // (task 14.5 owns those). Commands route through a real IO backed by an
-// in-memory DB, and replies are captured by a recording Sender built on the same
-// fake-HTTP transport as sender_test.go, so assertions can check both the io
-// side effect and the delivered message.
+// on-disk temp DB, and replies are captured by a recording Sender built on the
+// same fake-HTTP transport as sender_test.go, so assertions can check both the
+// io side effect and the delivered message.
+//
+// This file also owns the MULTI-APP command harness the dispatch / broadcast
+// tests build on: a real two-App configuration, ONE database, ONE IO with a
+// populated App_Registry, and one Bot per App constructed exactly the way the
+// Bot_Manager does it (newBot + shared Startup_Gate + shared dedup cache +
+// shared pending-broadcast store). Two Apps rather than one is what makes the
+// App dimension assertable: every user-scoped read/write the command layer
+// performs is keyed by (App_ID, open_id), so the same open_id under app-a and
+// app-b must behave as two unrelated users (requirements 4.7, 4.10, 12.1, 12.4).
 
-const testAdminOpenID = "ou_admin"
+// Administrator open_ids of the two harness Apps. They are DIFFERENT values so a
+// test can prove that app-b's administrator is not an administrator of app-a
+// (requirement 10.2) — a shared value would make that assertion vacuous.
+const (
+	testAdminOpenID  = "ou_admin"   // app-a's admin_open_id
+	testAdminBOpenID = "ou_admin_b" // app-b's admin_open_id
+)
 
 // recordedSends captures every message the command layer sends, so a test can
 // assert the reply's msg_type and content.
@@ -87,24 +102,83 @@ func recordingSender(rec *recordedSends) *LarkSender {
 	})
 }
 
-// newCommandBot builds a Bot wired to a fresh in-memory DB, a real IO, and a
-// recording Sender. adminOpenID is configured so the /send_all admin check can
-// be exercised.
-func newCommandBot(t *testing.T) (*Bot, *recordedSends) {
+// commandFixture is the two-App command harness: ONE database, ONE IO whose
+// App_Registry carries a runtime per App, and one Bot per App sharing the
+// process-level collaborators (Startup_Gate, dedup cache, pending-broadcast
+// store) exactly as the Bot_Manager wires them (requirements 9.1, 9.4, 9.13,
+// 10.7).
+type commandFixture struct {
+	cfg  *config.Config
+	io   *appio.IO
+	gate *StartupGate
+	bots map[string]*Bot
+	recs map[string]*recordedSends
+}
+
+// commandConfigJSON is the two-App configuration the harness loads. The App_IDs
+// and Lark_App_IDs deliberately match bot_test.go's synthetic snapshots, so an
+// identity means the same thing in both fixtures. app-a is feishu with an
+// administrator; app-b is lark with a DIFFERENT administrator — a cross-platform
+// pair in one deployment (requirement 1.13) whose admin sets do not overlap
+// (requirement 10.2). Neither declares an upload endpoint: the command layer
+// never uploads (that is the mail path, covered in internal/io).
+func commandConfigJSON(dataDir string) string {
+	return `{
+	  "default_lang": "en",
+	  "data_dir": "` + dataDir + `",
+	  "mail_domain": "mx.mailhost.test",
+	  "apps": [
+	    {
+	      "id": "` + testAppAID + `",
+	      "name": "App A",
+	      "platform": "feishu",
+	      "mail_domain": "a.mx.test",
+	      "default_mail_domain": "a.alloc.test",
+	      "app_id": "` + testLarkAppIDA + `",
+	      "app_secret": "secret-a",
+	      "verification_token": "token-a",
+	      "admin_open_id": "` + testAdminOpenID + `"
+	    },
+	    {
+	      "id": "` + testAppBID + `",
+	      "name": "App B",
+	      "platform": "lark",
+	      "mail_domain": "b.mx.test",
+	      "default_mail_domain": "b.alloc.test",
+	      "app_id": "` + testLarkAppIDB + `",
+	      "app_secret": "secret-b",
+	      "verification_token": "token-b",
+	      "admin_open_id": "` + testAdminBOpenID + `"
+	    }
+	  ]
+	}`
+}
+
+// newCommandFixture builds the whole harness in the production startup order:
+// config -> DB -> migrate -> IO -> SetContexts -> Init -> construct every Bot ->
+// register every App's runtime. The registry is complete before any test event is
+// dispatched, mirroring requirement 9.5 ("all Senders registered before the first
+// WebSocket opens").
+//
+// The pending-broadcast staging release is wired through a finalizer that mirrors
+// lark.Manager.BroadcastFinalized, so an accepted broadcast's entry is removed
+// exactly once, by its worker's exit (requirements 10.14, 10.18) — without it,
+// every accepted broadcast would leak its App's capacity and the harness would
+// diverge from production.
+func newCommandFixture(t *testing.T) *commandFixture {
+	t.Helper()
+	return newCommandFixtureFrom(t, commandConfigJSON)
+}
+
+// newCommandFixtureFrom is newCommandFixture over a caller-rendered configuration
+// (render receives the fixture's data_dir). It lets a test load a variant of the
+// two-App deployment — e.g. an App with no admin_open_id — through the real
+// config.Load validation instead of editing a Bot's App snapshot after the fact.
+func newCommandFixtureFrom(t *testing.T, render func(dataDir string) string) *commandFixture {
 	t.Helper()
 	dir := filepath.ToSlash(t.TempDir())
-	body := `{
-	  "platform": "feishu",
-	  "default_lang": "en",
-	  "data_dir": "` + dir + `",
-	  "mail_domain": "mx.mailhost.test",
-	  "default_mail_domain": "alloc.test",
-	  "app_id": "a",
-	  "app_secret": "b",
-	  "admin_open_id": "` + testAdminOpenID + `"
-	}`
 	p := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(render(dir)), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	cfg, err := config.Load(p)
@@ -116,20 +190,87 @@ func newCommandBot(t *testing.T) (*Bot, *recordedSends) {
 		t.Fatalf("db.New: %v", err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-
-	ioRef := appio.New(cfg, database)
-	ioRef.SetContexts(context.Background())
-	if err := ioRef.Init(context.Background()); err != nil {
-		t.Fatalf("io.Init: %v", err)
+	// db.New creates no tables: all DDL belongs to the Migrator.
+	if _, err := db.NewMigrator(database).Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate: %v", err)
 	}
 
-	b := New(context.Background(), cfg, ioRef)
-	t.Cleanup(func() { b.dedupCache.Close() })
+	core := appio.NewWithRegistry(cfg, database, appio.NewAppRegistry())
+	core.SetContexts(context.Background())
+	if err := core.Init(context.Background()); err != nil {
+		t.Fatalf("io.Init: %v", err)
+	}
+	// Registered before the DB cleanup above runs (cleanups are LIFO), so no
+	// broadcast worker can still be touching a closed database.
+	t.Cleanup(func() { _ = core.StopBroadcasts() })
 
-	rec := &recordedSends{}
-	b.sender = recordingSender(rec)
-	ioRef.SetSender(b.sender)
-	return b, rec
+	f := &commandFixture{
+		cfg:  cfg,
+		io:   core,
+		gate: openGate(), // running phase: refusals can only come from an App's own gate
+		bots: make(map[string]*Bot),
+		recs: make(map[string]*recordedSends),
+	}
+	shared := newSharedDeps(t)
+	core.SetBroadcastFinalizer(pendingReleaser{store: shared.PendingBc})
+
+	for _, app := range cfg.Apps() {
+		b, err := newBot(context.Background(), cfg, app, core, f.gate, shared)
+		if err != nil {
+			t.Fatalf("newBot(%s): %v", app.ID, err)
+		}
+		rec := &recordedSends{}
+		// The Bot's own Sender and the one registered under its App_ID must be the
+		// SAME instance, so a reply and a broadcast fan-out are recorded together
+		// and "app-b's Sender was never used for app-a" stays observable.
+		b.sender = recordingSender(rec)
+		if err := core.Registry().Register(&appio.AppRuntime{App: app, Sender: b.sender}); err != nil {
+			t.Fatalf("register app %s: %v", app.ID, err)
+		}
+		f.bots[app.ID] = b
+		f.recs[app.ID] = rec
+	}
+	return f
+}
+
+// pendingReleaser mirrors lark.Manager's BroadcastFinalizer: it drops the staging
+// entry of a (App_ID, request_id) unconditionally when the worker exits, which is
+// the single owed removal for an accepted broadcast (requirements 10.14, 10.18).
+type pendingReleaser struct{ store *pendingBroadcastStore }
+
+func (p pendingReleaser) BroadcastFinalized(appID, requestID, _ string) {
+	p.store.consume(appID, requestID)
+}
+
+// bot returns the Bot of appID together with that App's recorded sends.
+func (f *commandFixture) bot(t *testing.T, appID string) (*Bot, *recordedSends) {
+	t.Helper()
+	b, ok := f.bots[appID]
+	if !ok {
+		t.Fatalf("fixture has no bot for app %q", appID)
+	}
+	return b, f.recs[appID]
+}
+
+// newCommandBot returns the Bot of app-a from a fresh two-App fixture, the
+// single-App view most command / dispatch tests want. The second App still
+// exists behind it (same DB, same IO, same registry), so a test that only uses
+// app-a is nevertheless running against a multi-App deployment.
+func newCommandBot(t *testing.T) (*Bot, *recordedSends) {
+	t.Helper()
+	return newCommandFixture(t).bot(t, testAppAID)
+}
+
+// newCommandBotPair returns both Apps' Bots and recorders from ONE fixture, i.e.
+// two Bots over one database and one IO. It is the fixture for every cross-App
+// isolation assertion: the two Bots differ only in their App snapshot, so any
+// leakage between them is a real App-dimension defect rather than a test artifact.
+func newCommandBotPair(t *testing.T) (a, b *Bot, recA, recB *recordedSends) {
+	t.Helper()
+	f := newCommandFixture(t)
+	a, recA = f.bot(t, testAppAID)
+	b, recB = f.bot(t, testAppBID)
+	return a, b, recA, recB
 }
 
 // textOf decodes the {"text":"..."} content of a text message.
@@ -263,7 +404,7 @@ func TestCmdBind(t *testing.T) {
 	if oc != dedup.Committed || err != nil {
 		t.Fatalf("bind success: outcome=%v err=%v", oc, err)
 	}
-	domains, err := b.io.GetUserDomains(ctx, "ou_user")
+	domains, err := b.io.GetUserDomains(ctx, b.AppID(), "ou_user")
 	if err != nil || len(domains) != 1 || domains[0] != "example.com" {
 		t.Fatalf("after bind, domains=%v err=%v", domains, err)
 	}
@@ -290,7 +431,7 @@ func TestCmdBind(t *testing.T) {
 	}
 
 	// Cross-user collision -> "already bound to another" (requirement 3.3).
-	if _, e := b.io.Bind(ctx, "ou_owner", "taken.com"); e != nil {
+	if _, e := b.io.Bind(ctx, b.AppID(), "ou_owner", "taken.com"); e != nil {
 		t.Fatalf("seed owner bind: %v", e)
 	}
 	rec.reset()
@@ -306,7 +447,7 @@ func TestCmdDismiss(t *testing.T) {
 	b, rec := newCommandBot(t)
 	ctx := context.Background()
 
-	if _, err := b.io.Bind(ctx, "ou_user", "mine.com"); err != nil {
+	if _, err := b.io.Bind(ctx, b.AppID(), "ou_user", "mine.com"); err != nil {
 		t.Fatalf("seed bind: %v", err)
 	}
 
@@ -318,7 +459,7 @@ func TestCmdDismiss(t *testing.T) {
 	if got, want := textOf(t, rec.last(t)), i18n.T("toast_unbound", "en"); got != want {
 		t.Errorf("dismiss reply = %q, want %q", got, want)
 	}
-	if domains, _ := b.io.GetUserDomains(ctx, "ou_user"); len(domains) != 0 {
+	if domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_user"); len(domains) != 0 {
 		t.Errorf("domains after dismiss = %v, want empty", domains)
 	}
 
@@ -344,7 +485,7 @@ func TestCmdDismiss(t *testing.T) {
 func TestCmdListSendsCard(t *testing.T) {
 	b, rec := newCommandBot(t)
 	ctx := context.Background()
-	if _, err := b.io.Bind(ctx, "ou_user", "a.com"); err != nil {
+	if _, err := b.io.Bind(ctx, b.AppID(), "ou_user", "a.com"); err != nil {
 		t.Fatalf("seed bind: %v", err)
 	}
 	if oc, err := b.runCommand(ctx, "ou_user", "en", parseCommand("/list")); oc != dedup.Committed || err != nil {
@@ -385,7 +526,7 @@ func TestCmdUnblock(t *testing.T) {
 	b, rec := newCommandBot(t)
 	ctx := context.Background()
 
-	if _, err := b.io.BlockSender(ctx, "ou_user", "spam@evil.com"); err != nil {
+	if _, err := b.io.BlockSender(ctx, b.AppID(), "ou_user", "spam@evil.com"); err != nil {
 		t.Fatalf("seed block: %v", err)
 	}
 
@@ -397,7 +538,7 @@ func TestCmdUnblock(t *testing.T) {
 	if got, want := textOf(t, rec.last(t)), i18n.Tf("toast_unblocked", "en", "spam@evil.com"); got != want {
 		t.Errorf("unblock reply = %q, want %q", got, want)
 	}
-	if list, _ := b.io.GetBlockedSenders(ctx, "ou_user"); len(list) != 0 {
+	if list, _ := b.io.GetBlockedSenders(ctx, b.AppID(), "ou_user"); len(list) != 0 {
 		t.Errorf("blocked senders after unblock = %v, want empty", list)
 	}
 
@@ -451,7 +592,7 @@ func TestCmdLang(t *testing.T) {
 	if got, want := textOf(t, rec.last(t)), i18n.T("lang_set", "zh"); got != want {
 		t.Errorf("lang set reply = %q, want %q", got, want)
 	}
-	lang, source, found, err := b.io.GetUserLang(ctx, "ou_user")
+	lang, source, found, err := b.io.GetUserLang(ctx, b.AppID(), "ou_user")
 	if err != nil || !found || lang != config.LangZH || source != db.LangSourceManual {
 		t.Fatalf("stored lang = (%q,%q,%v,%v), want (zh,manual,true,nil)", lang, source, found, err)
 	}
@@ -465,8 +606,124 @@ func TestCmdLang(t *testing.T) {
 	if got, want := textOf(t, rec.last(t)), i18n.T("err_invalid_args", "en"); got != want {
 		t.Errorf("lang invalid reply = %q, want %q", got, want)
 	}
-	if lang, _, _, _ := b.io.GetUserLang(ctx, "ou_user"); lang != config.LangZH {
+	if lang, _, _, _ := b.io.GetUserLang(ctx, b.AppID(), "ou_user"); lang != config.LangZH {
 		t.Errorf("stored lang after invalid = %q, want unchanged zh", lang)
+	}
+}
+
+// --- App dimension of the command layer (requirements 4.7, 4.10, 12.1, 12.4) --
+
+// TestCommandsAreAppScoped is the App-dimension red line for the whole text
+// command surface: the SAME open_id issuing the SAME commands through two
+// different Apps' bots must end up with two INDEPENDENT users. It runs one
+// command per data kind on each App and asserts that neither App can see or
+// disturb the other's rows:
+//
+//   - /bind — a domain bound through app-a is not in app-b's domain list, and the
+//     GLOBAL uniqueness of `domain` means app-b binding the same name is refused
+//     without touching app-a's binding (requirements 4.1, 6.5, 13.2);
+//   - /unblock_sender — a block seeded under app-b survives app-a's unblock of the
+//     same target (requirements 12.1, 12.6, 12.8);
+//   - /lang — a language preference set through app-a leaves app-b's row untouched
+//     (requirement 12.4).
+//
+// Both Bots share one database, one IO and one registry, so any leak here would
+// be a real defect rather than a fixture artifact.
+func TestCommandsAreAppScoped(t *testing.T) {
+	a, bb, recA, recB := newCommandBotPair(t)
+	ctx := context.Background()
+	const user = "ou_shared" // the same open_id in both Apps
+
+	// --- domains ------------------------------------------------------------
+	if oc, err := a.runCommand(ctx, user, "en", parseCommand("/bind shared.example")); oc != dedup.Committed || err != nil {
+		t.Fatalf("app-a bind: outcome=%v err=%v", oc, err)
+	}
+	if domains, err := a.io.GetUserDomains(ctx, a.AppID(), user); err != nil || len(domains) != 1 || domains[0] != "shared.example" {
+		t.Fatalf("app-a domains = %v (err=%v), want [shared.example]", domains, err)
+	}
+	if domains, err := bb.io.GetUserDomains(ctx, bb.AppID(), user); err != nil || len(domains) != 0 {
+		t.Fatalf("app-b domains = %v (err=%v), want empty: (App_ID, open_id) is the identity", domains, err)
+	}
+
+	// `domain` is globally unique, so app-b's user cannot take the same name and
+	// app-a's binding is untouched — and the refusal names no other App.
+	recB.reset()
+	if oc, err := bb.runCommand(ctx, user, "en", parseCommand("/bind shared.example")); oc != dedup.Committed || err != nil {
+		t.Fatalf("app-b bind of a taken domain: outcome=%v err=%v", oc, err)
+	}
+	if got, want := textOf(t, recB.last(t)), i18n.T("toast_domain_already_other", "en"); got != want {
+		t.Errorf("app-b duplicate-bind reply = %q, want %q", got, want)
+	}
+	for _, leak := range []string{a.AppID(), a.app.Name, user} {
+		if strings.Contains(textOf(t, recB.last(t)), leak) {
+			t.Errorf("duplicate-bind refusal leaks the holder's identity %q: %q", leak, textOf(t, recB.last(t)))
+		}
+	}
+	if domains, _ := a.io.GetUserDomains(ctx, a.AppID(), user); len(domains) != 1 {
+		t.Errorf("app-a domains after app-b's refused bind = %v, want unchanged", domains)
+	}
+
+	// --- block lists --------------------------------------------------------
+	if _, err := bb.io.BlockSender(ctx, bb.AppID(), user, "spam@evil.com"); err != nil {
+		t.Fatalf("seed app-b block: %v", err)
+	}
+	recA.reset()
+	if oc, err := a.runCommand(ctx, user, "en", parseCommand("/unblock_sender spam@evil.com")); oc != dedup.Committed || err != nil {
+		t.Fatalf("app-a unblock: outcome=%v err=%v", oc, err)
+	}
+	if list, _ := bb.io.GetBlockedSenders(ctx, bb.AppID(), user); len(list) != 1 || list[0] != "spam@evil.com" {
+		t.Errorf("app-b block list after app-a's unblock = %v, want [spam@evil.com] (req 12.1/12.8)", list)
+	}
+
+	// --- language preference -------------------------------------------------
+	if oc, err := a.runCommand(ctx, user, "en", parseCommand("/lang zh")); oc != dedup.Committed || err != nil {
+		t.Fatalf("app-a lang: outcome=%v err=%v", oc, err)
+	}
+	if lang, _, found, err := a.io.GetUserLang(ctx, a.AppID(), user); err != nil || !found || lang != config.LangZH {
+		t.Fatalf("app-a lang = (%q,%v,%v), want (zh,true,nil)", lang, found, err)
+	}
+	if lang, _, found, err := bb.io.GetUserLang(ctx, bb.AppID(), user); err != nil || found || lang != "" {
+		t.Errorf("app-b lang = (%q,found=%v,err=%v), want unset: language is per (App_ID, open_id) (req 12.4)", lang, found, err)
+	}
+}
+
+// TestCmdSendAllAdminIsPerApp locks requirement 10.2's App dimension: app-b's
+// administrator is NOT an administrator of app-a. Issuing /send_all through
+// app-a's bot as app-b's admin is refused with the app-agnostic
+// broadcast_forbidden text, creates no staging entry under either App, and the
+// refusal does not hint that the operator is an administrator somewhere else.
+func TestCmdSendAllAdminIsPerApp(t *testing.T) {
+	a, bb, recA, _ := newCommandBotPair(t)
+	ctx := context.Background()
+
+	oc, err := a.runCommand(ctx, testAdminBOpenID, "en", parseCommand("/send_all hello"))
+	if oc != dedup.Committed || err != nil {
+		t.Fatalf("foreign-admin send_all: outcome=%v err=%v", oc, err)
+	}
+	if got, want := textOf(t, recA.last(t)), i18n.T("broadcast_forbidden", "en"); got != want {
+		t.Errorf("foreign-admin reply = %q, want %q", got, want)
+	}
+	for _, leak := range []string{bb.AppID(), bb.app.Name, testAdminBOpenID} {
+		if strings.Contains(textOf(t, recA.last(t)), leak) {
+			t.Errorf("refusal leaks %q, want an app-agnostic message (req 10.2)", leak)
+		}
+	}
+	if n := pendingCount(a); n != 0 {
+		t.Errorf("app-a pending after foreign-admin send_all = %d, want 0", n)
+	}
+	if n := pendingCount(bb); n != 0 {
+		t.Errorf("app-b pending after foreign-admin send_all = %d, want 0", n)
+	}
+
+	// ...and each App's own administrator IS accepted on that App.
+	if oc, err := bb.runCommand(ctx, testAdminBOpenID, "en", parseCommand("/send_all hello")); oc != dedup.Committed || err != nil {
+		t.Fatalf("own-admin send_all on app-b: outcome=%v err=%v", oc, err)
+	}
+	if n := pendingCount(bb); n != 1 {
+		t.Errorf("app-b pending after its own admin's send_all = %d, want 1", n)
+	}
+	if n := pendingCount(a); n != 0 {
+		t.Errorf("app-a pending after app-b's send_all = %d, want 0 (per-App buckets, req 10.7)", n)
 	}
 }
 

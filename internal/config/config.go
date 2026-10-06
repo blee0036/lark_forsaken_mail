@@ -1,14 +1,25 @@
+// This file owns the Config type, its accessors, and steps S1, S2 and S7–S10 of
+// the load pipeline (design "#### 1.3 加载流水线"); S3–S5 live in apps_parse.go
+// and S6 in apps_validate.go.
+//
+// Config carries Global_Config only (requirement 1.3). Every per-App value —
+// platform, the two mail domains, the four Lark credentials, the admin open_id
+// and the upload pair — lives on the immutable config.App snapshots reachable
+// through Apps/App (design decision D1), together with the platform-derived
+// endpoints App.APIBaseURL / App.WSDomain. Read them from the App you are
+// acting for: one deployment can serve feishu and lark Apps at the same time
+// (requirement 1.13), so there is deliberately no process-wide "the platform"
+// or "the credentials".
 package config
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
-
-	lark "github.com/larksuite/oapi-sdk-go/v3"
 
 	"lark-forsaken-mail/internal/normalize"
 )
@@ -77,47 +88,33 @@ type LimitsConfig struct {
 	MaxRecipients           int
 }
 
-// Config is the fully parsed, validated application configuration. All numeric
-// limits have been resolved to their effective values and both mail domains have
-// been normalized (requirement 19) so they match the routing key derived from
-// inbound envelopes.
+// Config is the fully parsed, validated process-level configuration. Everything
+// per-App lives in the immutable App snapshots reachable through Apps/App; what
+// remains here is Global_Config (requirement 1.3) plus the two derived values
+// the process as a whole needs.
 type Config struct {
-	Platform    string
 	DefaultLang string
 	DataDir     string // raw configured value; "" means "unset" (see resolveDataDir)
 	Mailin      MailinConfig
+	Limits      LimitsConfig
 
-	// MailDomain is this service's own mail host name (e.g. "mx.example.com"),
-	// normalized to punycode/lowercase. It has exactly two roles: the MX-record
-	// target advertised to users, and the SMTP greeting (EHLO) host name. It is
-	// NEVER used to allocate addresses or domains.
-	MailDomain string
+	// GreetDomain is the SMTP greeting (EHLO) host name, already normalized.
+	// It comes from Global_Config's mail_domain when that is non-empty
+	// (requirement 1.4), otherwise from the MailDomain of the App with the
+	// smallest App_ID (requirement 1.10). It never takes part in domain
+	// allocation and is never shown as an MX target.
+	GreetDomain string
+	// GreetDomainSource is "" when GreetDomain came from Global_Config, and the
+	// App_ID that supplied it otherwise, so the startup log can state the
+	// origin (requirements 1.10, 14.3).
+	GreetDomainSource string
 
-	// DefaultMailDomain is the parent domain under which quick-start default
-	// domains are allocated as "<random>.<default_mail_domain>" (e.g.
-	// "<random>.example.com"), normalized to punycode/lowercase. This is the
-	// only domain used for allocation. When omitted it falls back to MailDomain,
-	// which preserves the behavior of configs written before the two roles were
-	// split.
-	DefaultMailDomain string
-
-	Limits LimitsConfig
-
-	// Lark credentials. AppID and AppSecret authenticate the WebSocket long
-	// connection and HTTP API; VerificationToken and EncryptKey configure the
-	// event dispatcher and are optional under the WS long-connection model.
-	AppID             string
-	AppSecret         string
-	VerificationToken string
-	EncryptKey        string
-
-	// AdminOpenID identifies the sole broadcast administrator (requirement 13).
-	AdminOpenID string
-
-	// Optional Cloudflare Worker HTML upload endpoint. Both fields must be set
-	// together or both left empty (requirement 10.5 upload pairing).
-	UploadURL   string
-	UploadToken string
+	// apps is in App_ID byte order — the single traversal order of requirement
+	// 1.2 — and appByID indexes the very same snapshots. Both are written once
+	// during Load and read-only afterwards, which is what makes App/Apps safe
+	// for any number of concurrent goroutines (requirement 1.9).
+	apps    []App
+	appByID map[string]App
 
 	// dataDir is the resolved, writable data directory computed during Load.
 	dataDir string
@@ -128,16 +125,10 @@ type Config struct {
 // change_bot_alert_msg, close_old_date) are deliberately absent so they are
 // never parsed (requirement 10.7); unknown keys are ignored by encoding/json.
 type fileConfig struct {
-	Platform    string       `json:"platform"`
+	// ---- Global_Config: top level only, never inside an App (requirement 1.3) ----
 	DefaultLang string       `json:"default_lang"`
 	DataDir     string       `json:"data_dir"`
 	Mailin      MailinConfig `json:"mailin"`
-
-	// MailDomain ("mail_domain") is the MX target / SMTP greeting host only;
-	// DefaultMailDomain ("default_mail_domain") is the allocation parent domain
-	// and defaults to MailDomain when omitted.
-	MailDomain        string `json:"mail_domain"`
-	DefaultMailDomain string `json:"default_mail_domain"`
 
 	// Numeric limits/timeouts. 0 or omitted => default, negative => error.
 	MaxMessageBytes    int64 `json:"max_message_bytes"`
@@ -149,24 +140,53 @@ type fileConfig struct {
 	SMTPWriteTimeoutSeconds int `json:"smtp_write_timeout_seconds"`
 	MaxRecipients           int `json:"max_recipients"`
 
-	AppID             string `json:"app_id"`
+	// ---- Global_Config values that double as the per-field fallback source
+	// for every App (requirements 3.2, 3.3). mail_domain additionally has a
+	// Global_Config-only role: the SMTP greeting host (requirement 1.4).
+	Platform          string `json:"platform"`
+	MailDomain        string `json:"mail_domain"`
+	DefaultMailDomain string `json:"default_mail_domain"`
+	AppID             string `json:"app_id"` // legacy Lark_App_ID
 	AppSecret         string `json:"app_secret"`
 	VerificationToken string `json:"verification_token"`
 	EncryptKey        string `json:"encrypt_key"`
+	AdminOpenID       string `json:"admin_open_id"`
+	UploadURL         string `json:"upload_url"`
+	UploadToken       string `json:"upload_token"`
 
-	AdminOpenID string `json:"admin_open_id"`
-
-	UploadURL   string `json:"upload_url"`
-	UploadToken string `json:"upload_token"`
+	// Apps is a *json.RawMessage rather than []fileApp so parseApps can tell
+	// three cases apart (requirements 3.1, 2.8): nil means the key is absent and
+	// "null" means an explicit JSON null — both select the legacy single-App
+	// synthesis — while any non-array or empty array is a validation error.
+	Apps *json.RawMessage `json:"apps"`
 }
 
-// Load reads, parses, and validates the JSON configuration file at path
-// (requirement 10.1/10.2). A missing file or invalid JSON yields a clear,
-// wrapped error. On success every field has been validated (requirement 10.5),
-// numeric fields resolved (requirement 10.6), the mail domain normalized, and
-// the data directory resolved, created, and probed for writability
-// (requirement 10.4).
+// Load reads, parses, and validates the JSON configuration file at path,
+// running the ten pipeline steps in the fixed order requirement 3.9 mandates
+// (design "#### 1.3 加载流水线"):
+//
+//	S1  read the file and unmarshal it into fileConfig
+//	S2  resolveGlobals   — default_lang / data_dir / mailin / Limits
+//	S3  parseApps        — the apps array, or the legacy single-App synthesis
+//	S4  applyFallback    — per-field inheritance from the deprecated top level
+//	S5  normalizeDomains — lowercase punycode for both domains
+//	S6  validate         — requirement 2.11's fixed check order
+//	S7  buildSnapshots   — the App_ID-ordered snapshots and lookup map
+//	S8  resolveGreetDomain — the SMTP greeting host and its origin
+//	S9  overlap notice   — related default_mail_domain values (requirement 1.8)
+//	S10 resolveDataDir   — create and probe the data directory
+//
+// The order is what makes the outcome reproducible: fallback before
+// normalization before validation means validation always judges the effective,
+// normalized value and can still echo the text the operator wrote.
+//
+// Every failure in S1–S9 returns before the caller constructs db.New, the
+// Migrator, the Bot_Manager or the SMTP listener, so requirements 2.12 and
+// 13.11 ("no WebSocket, no listener, no migration on a rejected config") hold
+// structurally, by call order, rather than by a check inside those components.
 func Load(path string) (*Config, error) {
+	// S1: read and decode. Both failures name the path, because a config error
+	// is usually "I edited the wrong file" or "I broke the JSON".
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config file %q: %w", path, err)
@@ -177,42 +197,58 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config JSON from %q: %w", path, err)
 	}
 
-	cfg := &Config{
-		Platform:          strings.TrimSpace(raw.Platform),
-		DefaultLang:       strings.TrimSpace(raw.DefaultLang),
-		DataDir:           strings.TrimSpace(raw.DataDir),
-		Mailin:            raw.Mailin,
-		AppID:             strings.TrimSpace(raw.AppID),
-		AppSecret:         strings.TrimSpace(raw.AppSecret),
-		VerificationToken: strings.TrimSpace(raw.VerificationToken),
-		EncryptKey:        strings.TrimSpace(raw.EncryptKey),
-		AdminOpenID:       strings.TrimSpace(raw.AdminOpenID),
-		UploadURL:         strings.TrimSpace(raw.UploadURL),
-		UploadToken:       strings.TrimSpace(raw.UploadToken),
-	}
+	cfg := &Config{}
 
-	if err := cfg.validateEnums(); err != nil {
-		return nil, err
-	}
-	if err := cfg.validateCredentials(); err != nil {
-		return nil, err
-	}
-	if err := cfg.validateMailDomains(raw.MailDomain, raw.DefaultMailDomain); err != nil {
-		return nil, err
-	}
-	if err := cfg.validateMailin(); err != nil {
-		return nil, err
-	}
-	if err := cfg.validateUpload(); err != nil {
-		return nil, err
-	}
-	if err := cfg.validateAdmin(); err != nil {
-		return nil, err
-	}
-	if err := cfg.applyNumericDefaults(&raw); err != nil {
+	// S2: Global_Config. Unchanged behavior — enum check, mailin defaults and
+	// the omitted/zero/negative numeric rule.
+	if err := cfg.resolveGlobals(&raw); err != nil {
 		return nil, err
 	}
 
+	// S3: the apps array, or the legacy single App synthesized from the
+	// top-level fields when the key is absent or JSON null (requirement 3.1).
+	drafts, err := parseApps(raw.Apps)
+	if err != nil {
+		return nil, err
+	}
+	if drafts == nil {
+		drafts = []appDraft{synthesizeLegacy(&raw)}
+	}
+
+	// S4: per-field fallback, then one deprecation warning per affected App in
+	// App_ID order (requirements 3.2, 3.3, 3.5). synthesizeLegacy already ran
+	// applyFallback on its draft; the function is idempotent, so running it
+	// over every draft here keeps the pipeline uniform without double-counting
+	// an inherited field.
+	for i := range drafts {
+		applyFallback(&drafts[i], &raw)
+	}
+	logFallbackWarnings(drafts)
+
+	// S5: normalize both domains, parking failures on the draft so they surface
+	// at requirement 2.4's position in the validation order.
+	for i := range drafts {
+		normalizeDomains(&drafts[i])
+	}
+
+	// S6: the first failure in requirement 2.11's order, or nil.
+	if err := validate(drafts); err != nil {
+		return nil, err
+	}
+
+	// S7: the ids are valid and unique, so sorting them is a total order and
+	// the snapshots (and every later traversal) are deterministic.
+	cfg.buildSnapshots(drafts)
+
+	// S8/S9: the two derived, App-dependent values.
+	if err := cfg.resolveGreetDomain(raw.MailDomain); err != nil {
+		return nil, err
+	}
+	logDefaultDomainOverlaps(cfg.apps)
+
+	// S10: last, because creating and probing a directory is the only step with
+	// a side effect outside the process — a config that is going to be rejected
+	// must not leave a data directory behind.
 	dir, err := cfg.resolveDataDir()
 	if err != nil {
 		return nil, err
@@ -222,64 +258,31 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// validateEnums checks the platform and default_lang enums (requirement 10.5).
-func (c *Config) validateEnums() error {
-	switch c.Platform {
-	case PlatformFeishu, PlatformLark:
-	default:
-		return fmt.Errorf("invalid platform %q: must be %q or %q", c.Platform, PlatformFeishu, PlatformLark)
+// resolveGlobals is pipeline step S2: the Global_Config fields, which are
+// entirely App-independent (requirement 1.3). Its behavior is unchanged from
+// the single-App version — the platform enum check is the only thing that left,
+// because platform is now a per-App field validated in step S6.
+func (c *Config) resolveGlobals(raw *fileConfig) error {
+	c.DefaultLang = strings.TrimSpace(raw.DefaultLang)
+	c.DataDir = strings.TrimSpace(raw.DataDir)
+	c.Mailin = raw.Mailin
+
+	if err := c.validateDefaultLang(); err != nil {
+		return err
 	}
+	if err := c.validateMailin(); err != nil {
+		return err
+	}
+	return c.applyNumericDefaults(raw)
+}
+
+// validateDefaultLang checks the default_lang enum (requirement 10.5).
+func (c *Config) validateDefaultLang() error {
 	switch c.DefaultLang {
 	case LangEN, LangZH:
-	default:
-		return fmt.Errorf("invalid default_lang %q: must be %q or %q", c.DefaultLang, LangEN, LangZH)
-	}
-	return nil
-}
-
-// validateCredentials requires the core Lark API credentials to be present
-// (requirement 10.5). Under the WebSocket long-connection model, verification
-// token and encrypt key are optional (they configure webhook verification /
-// event encryption, which the WS channel does not require), so they are not
-// forced to be non-empty here.
-func (c *Config) validateCredentials() error {
-	if c.AppID == "" {
-		return errors.New("app_id must not be empty")
-	}
-	if c.AppSecret == "" {
-		return errors.New("app_secret must not be empty")
-	}
-	return nil
-}
-
-// validateMailDomains normalizes and validates the two distinct mail domains via
-// internal/normalize, so both match the routing key derived from inbound
-// envelopes (requirement 10.5 / 19):
-//
-//   - mail_domain (e.g. "mx.example.com") is required. It is the service's own
-//     mail host: the MX-record target shown to users and the SMTP greeting host.
-//   - default_mail_domain (e.g. "example.com") is optional and is the parent
-//     domain used to allocate quick-start defaults as
-//     "<random>.<default_mail_domain>". When omitted it falls back to
-//     mail_domain, so pre-split configs keep their previous behavior.
-func (c *Config) validateMailDomains(rawMail, rawDefault string) error {
-	nd, err := normalize.Domain(rawMail)
-	if err != nil {
-		return fmt.Errorf("invalid mail_domain: %w", err)
-	}
-	c.MailDomain = nd
-
-	if strings.TrimSpace(rawDefault) == "" {
-		// Omitted: reuse mail_domain as the allocation parent (backward compat).
-		c.DefaultMailDomain = nd
 		return nil
 	}
-	dd, err := normalize.Domain(rawDefault)
-	if err != nil {
-		return fmt.Errorf("invalid default_mail_domain: %w", err)
-	}
-	c.DefaultMailDomain = dd
-	return nil
+	return fmt.Errorf("invalid default_lang %q: must be %q or %q", c.DefaultLang, LangEN, LangZH)
 }
 
 // validateMailin applies host/port defaults (0.0.0.0:25) and validates the port
@@ -299,36 +302,6 @@ func (c *Config) validateMailin() error {
 		return fmt.Errorf("invalid mailin.port %d: must be in 1..65535", c.Mailin.Port)
 	}
 	return nil
-}
-
-// validateUpload enforces that the optional HTML upload endpoint is configured
-// as a pair (requirement 10.5): both url and token, or neither.
-func (c *Config) validateUpload() error {
-	hasURL := c.UploadURL != ""
-	hasToken := c.UploadToken != ""
-	if hasURL != hasToken {
-		return errors.New("upload_url and upload_token must both be set or both be empty")
-	}
-	return nil
-}
-
-// validateAdmin checks the shape of admin_open_id when present (requirement
-// 10.5). An empty admin is permitted (broadcast administration is then
-// unavailable); a non-empty value must look like a Lark open_id.
-func (c *Config) validateAdmin() error {
-	if c.AdminOpenID == "" {
-		return nil
-	}
-	if !isOpenID(c.AdminOpenID) {
-		return fmt.Errorf("invalid admin_open_id %q: expected a Lark open_id (e.g. \"ou_...\")", c.AdminOpenID)
-	}
-	return nil
-}
-
-// isOpenID reports whether s has the shape of a Lark open_id ("ou_" prefix with
-// a non-empty identifier body).
-func isOpenID(s string) bool {
-	return strings.HasPrefix(s, "ou_") && len(s) > len("ou_")
 }
 
 // applyNumericDefaults resolves every defaulted numeric field via applyDefault /
@@ -385,6 +358,213 @@ func applyDefault64(v, def int64) (int64, error) {
 	return v, nil
 }
 
+// buildSnapshots is pipeline step S7 (requirements 1.2, 2.9): it turns the
+// validated drafts into the immutable App snapshots, ordered by App_ID byte
+// order, and indexes the same values by id.
+//
+// It reuses sortedDrafts — the ordering validation itself walked in — so the
+// snapshot order and the validation order can never disagree. Every App field
+// is a string or a Credential (whose value is never written after
+// NewCredential), so storing the value in both the slice and the map stores two
+// independent copies; nothing a caller does to one can be observed through the
+// other.
+//
+// It must run after validate: with a duplicate id the map would silently keep
+// only one of the colliding Apps.
+func (c *Config) buildSnapshots(drafts []appDraft) {
+	sorted := sortedDrafts(drafts)
+
+	c.apps = make([]App, 0, len(sorted))
+	c.appByID = make(map[string]App, len(sorted))
+
+	for _, d := range sorted {
+		app := App{
+			ID:                d.id,
+			Name:              d.app.Name,
+			Platform:          d.app.Platform,
+			MailDomain:        d.mailDomain,
+			DefaultMailDomain: d.defaultMailDomain,
+			LarkAppID:         d.app.AppID,
+			AppSecret:         NewCredential(d.app.AppSecret),
+			VerificationToken: NewCredential(d.app.VerificationToken),
+			EncryptKey:        NewCredential(d.app.EncryptKey),
+			AdminOpenID:       d.app.AdminOpenID,
+			UploadURL:         d.app.UploadURL,
+			UploadToken:       NewCredential(d.app.UploadToken),
+		}
+		c.apps = append(c.apps, app)
+		c.appByID[app.ID] = app
+	}
+}
+
+// resolveGreetDomain is pipeline step S8: it decides the SMTP greeting (EHLO)
+// host name and records where it came from.
+//
+// Global_Config's mail_domain wins when it is non-empty (requirement 1.4), and
+// it is normalized here for the same reason the per-App domains are: the
+// greeting host must be the same lowercase punycode form everything else uses.
+// A malformed value is a startup error rather than a silent fallback — the
+// operator wrote it on purpose.
+//
+// Otherwise the greeting host is the MailDomain of apps[0], the App with the
+// smallest App_ID, and GreetDomainSource names that App so the startup log can
+// explain a value the operator never wrote (requirement 1.10). apps[0] is
+// always present: validate has already rejected an empty App set, and its
+// MailDomain is non-empty and normalized by requirement 2.4's check.
+func (c *Config) resolveGreetDomain(rawGlobalMailDomain string) error {
+	if strings.TrimSpace(rawGlobalMailDomain) != "" {
+		nd, err := normalize.Domain(rawGlobalMailDomain)
+		if err != nil {
+			return fmt.Errorf("invalid mail_domain %q: it is the SMTP greeting host name: %w",
+				strings.TrimSpace(rawGlobalMailDomain), err)
+		}
+		c.GreetDomain = nd
+		c.GreetDomainSource = ""
+		return nil
+	}
+
+	first := c.apps[0]
+	c.GreetDomain = first.MailDomain
+	c.GreetDomainSource = first.ID
+	log.Printf("config: %s Global_Config has no mail_domain, so the SMTP greeting host name is "+
+		"%q, taken from the mail_domain of the App with the smallest App_ID",
+		first.LogTag(), c.GreetDomain)
+	return nil
+}
+
+// logDefaultDomainOverlaps is pipeline step S9 (requirement 1.8): when two or
+// more Apps allocate quick-start domains under parents that are identical, or
+// where one is a subdomain of another, the configuration is accepted and a
+// single explanatory line is logged per related group.
+//
+// It is deliberately not an error. The global uniqueness constraint on `domain`
+// already prevents two Apps from owning the same allocated name, so overlapping
+// parents cannot produce an ownership conflict — they are a legitimate setup
+// (say, two teams under one company domain) that merely deserves to be visible
+// in the startup log.
+//
+// Grouping is transitive: a.example.com, example.com and b.example.com are
+// reported as one group even though the first and third are unrelated to each
+// other, because they all allocate under a shared parent and an operator
+// reading the line wants to see the whole cluster. apps is already in App_ID
+// order, so each group's ids come out ascending and the same file always
+// produces the same lines.
+func logDefaultDomainOverlaps(apps []App) {
+	n := len(apps)
+	// group[i] is the index of the group i belongs to; it only ever decreases,
+	// so it converges to the smallest index of each cluster.
+	group := make([]int, n)
+	for i := range group {
+		group[i] = i
+	}
+	related := false
+
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if !domainsRelated(apps[i].DefaultMailDomain, apps[j].DefaultMailDomain) {
+				continue
+			}
+			related = true
+			from, to := group[j], group[i]
+			if from == to {
+				continue
+			}
+			if to > from {
+				from, to = to, from
+			}
+			for k := range group {
+				if group[k] == from {
+					group[k] = to
+				}
+			}
+		}
+	}
+	if !related {
+		return
+	}
+
+	for root := 0; root < n; root++ {
+		var ids, domains []string
+		for i := root; i < n; i++ {
+			if group[i] == root {
+				ids = append(ids, apps[i].ID)
+				domains = append(domains, apps[i].DefaultMailDomain)
+			}
+		}
+		if len(ids) < 2 {
+			continue
+		}
+		log.Printf("config: apps [%s] have related default_mail_domain values [%s]: identical or "+
+			"parent/child quick-start parents are accepted, because the global uniqueness "+
+			"constraint on allocated domains already rules out an ownership conflict",
+			strings.Join(ids, ","), strings.Join(domains, ","))
+	}
+}
+
+// domainsRelated reports whether two normalized default_mail_domain values are
+// "related" in requirement 1.8's sense: equal, or one is a subdomain of the
+// other. The check is on a label boundary ('.' + parent), so "notexample.com"
+// and "example.com" are unrelated — a plain suffix test would have called them
+// related and logged a group that does not exist.
+func domainsRelated(a, b string) bool {
+	return a == b || strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a)
+}
+
+// Apps returns the App snapshots in App_ID byte order (requirement 1.2). The
+// returned slice is a fresh copy, so a caller may sort, filter, truncate or
+// overwrite it without affecting any other caller; the Apps themselves are
+// copies by value whose fields are strings or Credentials, and a Credential's
+// value is never written after construction (see App), so they are independent
+// snapshots too.
+//
+// Every traversal — startup, per-App logging, the summary lines — goes through
+// this method, which is what makes two loads of the same file produce the exact
+// same order.
+func (c *Config) Apps() []App {
+	out := make([]App, len(c.apps))
+	copy(out, c.apps)
+	return out
+}
+
+// App returns the immutable snapshot for appID and whether it was found
+// (requirement 1.9). A miss returns the zero App together with false: the zero
+// value is not a usable configuration, so callers must check the flag rather
+// than inspect the App (requirement 1.12).
+//
+// The map is read-only after Load, so this is safe to call from any number of
+// goroutines and always returns the same content for the same id.
+func (c *Config) App(appID string) (App, bool) {
+	app, ok := c.appByID[appID]
+	if !ok {
+		return App{}, false
+	}
+	return app, true
+}
+
+// AppIDs returns the configured App_IDs in ascending byte order — the set used
+// to decide whether a database row's owner is an Orphan_App_ID, and the order
+// the per-App summary lines are emitted in. The slice is freshly allocated on
+// every call.
+func (c *Config) AppIDs() []string {
+	out := make([]string, 0, len(c.apps))
+	for _, app := range c.apps {
+		out = append(out, app.ID)
+	}
+	return out
+}
+
+// LogTag is the convenience form of App(appID).LogTag(). An unconfigured id —
+// an Orphan_App_ID read out of the database, for instance — degrades to
+// `app=<appID>` rather than returning an empty string, so orphan warnings stay
+// filterable by the same `app=` key as every other App-scoped line
+// (requirements 5.10, 14.1).
+func (c *Config) LogTag(appID string) string {
+	if app, ok := c.App(appID); ok {
+		return app.LogTag()
+	}
+	return "app=" + appID
+}
+
 // resolveDataDir determines the data directory using the precedence
 // config.data_dir (non-empty) > env DATA_DIR > "." (requirement 10.4). It
 // creates the directory (MkdirAll) and verifies it is writable via a probe
@@ -433,22 +613,4 @@ func (c *Config) DBPath() string {
 func (c *Config) DSN() string {
 	p := filepath.ToSlash(c.DBPath())
 	return "file:" + p + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"
-}
-
-// APIBaseURL returns the platform-specific open-platform API base URL, sourced
-// from the SDK constants so it stays in lockstep with the SDK.
-func (c *Config) APIBaseURL() string {
-	switch c.Platform {
-	case PlatformLark:
-		return lark.LarkBaseUrl
-	default: // PlatformFeishu (validated in Load)
-		return lark.FeishuBaseUrl
-	}
-}
-
-// WSDomain returns the value to pass to larkws.WithDomain. The WebSocket client
-// uses the same open-platform base URL as the HTTP API (its built-in default is
-// lark.FeishuBaseUrl), so this mirrors APIBaseURL per platform.
-func (c *Config) WSDomain() string {
-	return c.APIBaseURL()
 }

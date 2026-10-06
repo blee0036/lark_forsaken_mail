@@ -33,6 +33,14 @@ import (
 // Each candidate is probed against domain_user's UNIQUE(domain); a collision
 // (RowsAffected==0) advances to the next attempt, escalating tier once a tier's
 // attempt budget is spent.
+// ErrNoDefaultDomainAvailable is returned when every one of the
+// bindMaxNameAttempts generated candidates collided with an existing domain
+// (requirement 6.12). It is a sentinel so the io layer can translate it into its
+// own domain-level "default domain unavailable" message; when it is returned the
+// database is left exactly as it was — no domain_user and no default_domain row
+// survives the failed attempt.
+var ErrNoDefaultDomainAvailable = errors.New("db: no default domain available")
+
 const (
 	bindMaxBusyRetries = 5
 	bindBaseBackoff    = 5 * time.Millisecond
@@ -44,28 +52,36 @@ const (
 )
 
 // BindDefaultDomainTx implements the "quick start" flow: it guarantees the user
-// identified by larkID ends up with exactly one default domain of the form
-// "<random>.<defaultMailDomain>", and that any number of concurrent callers for
-// the same user all return the identical domain (requirements 3.5, 16.10).
+// identified by the User_Key (appID, larkID) ends up with exactly one default
+// domain of the form "<random>.<defaultMailDomain>", and that any number of
+// concurrent callers for the same User_Key all return the identical domain
+// (requirements 3.5, 6.7, 16.10). The same open_id under a different App is a
+// different user and gets its own independent default domain (requirement 4.3).
 //
-// defaultMailDomain is the caller's config.DefaultMailDomain (the allocation
-// parent, e.g. "example.com") — deliberately NOT config.MailDomain, which is
-// only the MX target / SMTP greeting host (e.g. "mx.example.com").
+// defaultMailDomain is the calling App's config.DefaultMailDomain (the
+// allocation parent, e.g. "example.com") — deliberately NOT config.MailDomain,
+// which is only the MX target / SMTP greeting host (e.g. "mx.example.com").
 //
 // Guarantees:
-//   - At most one row in default_domain per user (enforced by its lark_id
-//     PRIMARY KEY; this method never uses INSERT OR REPLACE, which would churn
-//     the row and its FK children).
+//   - At most one row in default_domain per User_Key (enforced by its
+//     (app_id, lark_id) PRIMARY KEY; this method never uses INSERT OR REPLACE,
+//     which would churn the row and its FK children).
 //   - All concurrent callers return the same domain: exactly one writer wins the
-//     ON CONFLICT(lark_id) race and commits its random domain; every loser rolls
-//     back the random domain_user row it speculatively inserted (leaving no
-//     orphan) and reads the winner's domain back.
+//     ON CONFLICT(app_id, lark_id) race and commits its random domain; every
+//     loser rolls back the random domain_user row it speculatively inserted
+//     (leaving no orphan) and reads the winner's domain back.
+//   - The default_domain row carries the very same (domain, app_id, lark_id)
+//     triple as the domain_user row it points at (requirement 6.14) — that is
+//     what the composite FK in the schema requires, so a mismatched triple is
+//     rejected by the database rather than silently stored.
 //   - Idempotent: a caller that already has a default domain returns it without
 //     contending for the write lock (fast path).
-//   - Self-healing after unbind: because default_domain.domain has an FK
-//     ON DELETE CASCADE onto domain_user(domain) (requirement 3.4), unbinding the
-//     default domain removes the default_domain row, so the next call observes no
-//     default and generates a fresh routable domain.
+//   - Self-healing after unbind: because default_domain has an FK
+//     ON DELETE CASCADE onto domain_user(domain, app_id, lark_id)
+//     (requirements 3.4, 4.15), unbinding the default domain removes the
+//     default_domain row, so the next call observes no default and generates a
+//     fresh routable domain.
+//   - An invalid appID is rejected before any SQL runs (requirement 4.11).
 //
 // Concurrency model: the DSN sets _txlock=immediate, so BeginTx issues
 // BEGIN IMMEDIATE and acquires the write lock up front. SQLite permits a single
@@ -74,10 +90,13 @@ const (
 // the winner's row back within its own transaction. Write-lock contention that
 // outlives busy_timeout surfaces as SQLITE_BUSY and is retried with bounded
 // backoff.
-func (d *DB) BindDefaultDomainTx(ctx context.Context, larkID, defaultMailDomain string) (domain string, err error) {
+func (d *DB) BindDefaultDomainTx(ctx context.Context, appID, larkID, defaultMailDomain string) (domain string, err error) {
+	if err := requireAppID(appID); err != nil {
+		return "", err
+	}
 	var lastErr error
 	for attempt := 0; attempt <= bindMaxBusyRetries; attempt++ {
-		domain, err = d.bindDefaultDomainAttempt(ctx, larkID, defaultMailDomain)
+		domain, err = d.bindDefaultDomainAttempt(ctx, appID, larkID, defaultMailDomain)
 		if err == nil {
 			return domain, nil
 		}
@@ -101,12 +120,13 @@ func (d *DB) BindDefaultDomainTx(ctx context.Context, larkID, defaultMailDomain 
 // bindDefaultDomainAttempt performs one full attempt: the idempotent fast path
 // followed, when needed, by the conflict-winner transaction. It is retried by
 // BindDefaultDomainTx only on SQLITE_BUSY.
-func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDomain string) (string, error) {
-	// 1. Idempotent fast path: if the user already has a default domain, return
-	// it without taking the write lock. The FK integrity constraint guarantees
-	// the referenced domain_user row still exists, so no extra existence check
-	// is needed. This also covers the common repeat-call case cheaply.
-	if dom, ok, err := d.selectDefaultDomain(ctx, d.db, larkID); err != nil {
+func (d *DB) bindDefaultDomainAttempt(ctx context.Context, appID, larkID, defaultMailDomain string) (string, error) {
+	// 1. Idempotent fast path: if the User_Key already has a default domain,
+	// return it without taking the write lock. The FK integrity constraint
+	// guarantees the referenced domain_user row still exists, so no extra
+	// existence check is needed. This also covers the common repeat-call case
+	// cheaply.
+	if dom, ok, err := d.selectDefaultDomain(ctx, d.db, appID, larkID); err != nil {
 		return "", err
 	} else if ok {
 		return dom, nil
@@ -130,17 +150,19 @@ func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDo
 		return "", fmt.Errorf("savepoint: %w", err)
 	}
 
-	// 2c. Insert a fresh random domain owned by larkID, regenerating the label
-	// on the (extremely rare) chance it is already taken by anyone. ON CONFLICT
-	// DO NOTHING lets a collision report RowsAffected==0 without erroring or
-	// dirtying the savepoint, so we can simply try another label.
+	// 2c. Insert a fresh random domain owned by (appID, larkID), regenerating the
+	// label on the (extremely rare) chance it is already taken by anyone — the
+	// domain column is UNIQUE across the whole database, so a candidate collides
+	// with domains of every App, not just this one. ON CONFLICT DO NOTHING lets a
+	// collision report RowsAffected==0 without erroring or dirtying the
+	// savepoint, so we can simply try another label.
 	candidate := ""
 	for i := 0; i < bindMaxNameAttempts; i++ {
 		name := d.generateDomainLabel(i) + "." + defaultMailDomain
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO domain_user (domain, lark_id) VALUES (?, ?)
+			`INSERT INTO domain_user (domain, app_id, lark_id) VALUES (?, ?, ?)
 			 ON CONFLICT(domain) DO NOTHING`,
-			name, larkID,
+			name, appID, larkID,
 		)
 		if err != nil {
 			return "", fmt.Errorf("insert random domain_user: %w", err)
@@ -156,16 +178,27 @@ func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDo
 		// n == 0: the generated domain already exists; regenerate and retry.
 	}
 	if candidate == "" {
-		return "", fmt.Errorf("bind default domain: could not generate a unique domain after %d attempts", bindMaxNameAttempts)
+		// Exhausted: every candidate collided. Undo the transaction back to the
+		// savepoint and let the deferred rollback discard it, so the caller's
+		// failure leaves no new row behind (requirement 6.12). The savepoint
+		// rollback is belt-and-suspenders — no INSERT succeeded on this path —
+		// but it keeps "we leave nothing behind" true by construction rather
+		// than by reasoning about which statements ran.
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO bind_default"); err != nil {
+			return "", fmt.Errorf("rollback to savepoint after exhausting candidates: %w", err)
+		}
+		return "", fmt.Errorf("%w: could not generate a unique domain after %d attempts", ErrNoDefaultDomainAvailable, bindMaxNameAttempts)
 	}
 
-	// 2d. Attempt to claim the user's single default_domain slot. ON
-	// CONFLICT(lark_id) DO NOTHING is the linearization point of the race: at
-	// most one concurrent caller inserts the row.
+	// 2d. Attempt to claim the User_Key's single default_domain slot. ON
+	// CONFLICT(app_id, lark_id) DO NOTHING is the linearization point of the
+	// race: at most one concurrent caller inserts the row. The inserted triple is
+	// identical to the domain_user row written above, which is what the composite
+	// FK demands (requirement 6.14).
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO default_domain (lark_id, domain) VALUES (?, ?)
-		 ON CONFLICT(lark_id) DO NOTHING`,
-		larkID, candidate,
+		`INSERT INTO default_domain (domain, app_id, lark_id) VALUES (?, ?, ?)
+		 ON CONFLICT(app_id, lark_id) DO NOTHING`,
+		candidate, appID, larkID,
 	)
 	if err != nil {
 		return "", fmt.Errorf("insert default_domain: %w", err)
@@ -185,7 +218,7 @@ func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDo
 		return candidate, nil
 	}
 
-	// Loser: a concurrent caller already set this user's default_domain. Undo
+	// Loser: a concurrent caller already set this User_Key's default_domain. Undo
 	// our speculative domain_user insert so no orphan random domain lingers,
 	// then read the winner's domain back within this same transaction (the
 	// winner committed before this transaction acquired the write lock, so its
@@ -193,14 +226,14 @@ func (d *DB) bindDefaultDomainAttempt(ctx context.Context, larkID, defaultMailDo
 	if _, err := tx.ExecContext(ctx, "ROLLBACK TO bind_default"); err != nil {
 		return "", fmt.Errorf("rollback to savepoint: %w", err)
 	}
-	winner, ok, err := d.selectDefaultDomain(ctx, tx, larkID)
+	winner, ok, err := d.selectDefaultDomain(ctx, tx, appID, larkID)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
 		// Should be unreachable: DO NOTHING affected 0 rows only because a row
-		// for this lark_id already exists. Treat a missing read-back as a real
-		// error rather than returning an empty domain.
+		// for this (app_id, lark_id) already exists. Treat a missing read-back as
+		// a real error rather than returning an empty domain.
 		return "", errors.New("bind default domain: lost the race but no winner row found")
 	}
 	if _, err := tx.ExecContext(ctx, "RELEASE bind_default"); err != nil {
@@ -220,12 +253,15 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// selectDefaultDomain returns the user's current default domain. ok is false
-// (nil error) when the user has no default, which is an ordinary outcome the
-// caller handles by generating one.
-func (d *DB) selectDefaultDomain(ctx context.Context, q rowQuerier, larkID string) (domain string, ok bool, err error) {
+// selectDefaultDomain returns the User_Key's current default domain. Both
+// app_id and lark_id are part of the predicate, so the same open_id under a
+// different App never reads this App's default (requirements 4.3, 7.5). ok is
+// false (nil error) when the User_Key has no default, which is an ordinary
+// outcome the caller handles by generating one.
+func (d *DB) selectDefaultDomain(ctx context.Context, q rowQuerier, appID, larkID string) (domain string, ok bool, err error) {
 	err = q.QueryRowContext(ctx,
-		`SELECT domain FROM default_domain WHERE lark_id = ?`, larkID,
+		`SELECT domain FROM default_domain WHERE app_id = ? AND lark_id = ?`,
+		appID, larkID,
 	).Scan(&domain)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil

@@ -10,11 +10,24 @@ import (
 	"time"
 
 	"lark-forsaken-mail/internal/config"
+	appio "lark-forsaken-mail/internal/io"
 )
+
+// Compile-time assertion that *Uploader satisfies the io layer's Uploader
+// interface, so an instance can be registered as an AppRuntime.Uploader
+// (requirement 11.1). The dependency direction is upload -> io only: internal/io
+// never imports internal/upload, so no import cycle exists.
+var _ appio.Uploader = (*Uploader)(nil)
 
 // Uploader posts HTML mail bodies to the optional Cloudflare Worker upload
 // endpoint (requirement 12.1) and returns the stored uuid, which the io layer
 // turns into a "<upload_url>/mail/<uuid>" view button.
+//
+// One Uploader instance belongs to exactly one App and holds only that App's
+// upload_url / upload_token, so two Apps configured with different endpoints or
+// tokens can never cross-use each other's credentials (requirements 11.1,
+// 11.2). An App without both values configured gets no Uploader at all
+// (requirement 11.3) — that decision belongs to the startup wiring, not here.
 //
 // It differs from the tg_forsaken_mail_go reference in three deliberate ways:
 //   - Authentication is an "Authorization: Bearer <token>" header (matching the
@@ -43,20 +56,23 @@ type uploadResponse struct {
 	Success bool   `json:"success"`
 }
 
-// New constructs an Uploader from the application configuration and a
-// per-request timeout. It reads cfg.UploadURL and cfg.UploadToken (validated as
-// a pair by config.Load) and builds an http.Client whose Timeout bounds the
-// entire upload.
+// New constructs an Uploader for a single App from that App's immutable
+// configuration snapshot and a per-request timeout. It reads only app.UploadURL
+// and app.UploadToken (validated as a pair by config.Load) and builds an
+// http.Client whose Timeout bounds the entire upload.
 //
-// Taking *config.Config (rather than the bare url/token strings) matches the
-// task's New(cfg, timeout) signature and keeps the main wiring (task 15)
-// trivial; internal/config is already a shared dependency across the codebase.
+// The parameter is config.App rather than *config.Config precisely because an
+// instance must be per-App (requirement 11.1): nothing process-wide, and nothing
+// belonging to another App, is reachable from here. config.App is an immutable
+// value snapshot, so the two values are copied into the Uploader and cannot be
+// mutated afterwards by the caller (requirement 11.2).
+//
 // A trailing slash on the configured URL is trimmed so the request path is a
 // clean "<url>/upload" rather than "<url>//upload".
-func New(cfg *config.Config, timeout time.Duration) *Uploader {
+func New(app config.App, timeout time.Duration) *Uploader {
 	return &Uploader{
-		uploadURL:   strings.TrimRight(cfg.UploadURL, "/"),
-		uploadToken: cfg.UploadToken,
+		uploadURL:   strings.TrimRight(app.UploadURL, "/"),
+		uploadToken: app.UploadToken.Reveal(),
 		client:      &http.Client{Timeout: timeout},
 	}
 }
@@ -64,8 +80,8 @@ func New(cfg *config.Config, timeout time.Duration) *Uploader {
 // UploadHTML posts html to "<uploadURL>/upload" with a Bearer token and returns
 // the stored uuid. The request is built with the caller's context
 // (http.NewRequestWithContext) so it honors cancellation and deadlines in
-// addition to the client's Timeout. html is accepted as a string (matching
-// io.UploadHTMLFunc) and converted to bytes for the request body.
+// addition to the client's Timeout. html is accepted as a string (matching the
+// io.Uploader interface) and converted to bytes for the request body.
 //
 // It returns an error — and never a uuid alongside one — on any failure:
 // request construction, a transport error or context cancellation/timeout, a

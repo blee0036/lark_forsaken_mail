@@ -125,7 +125,7 @@ func TestOnMessage_GroupChatIgnored(t *testing.T) {
 	if rec.count() != 0 {
 		t.Errorf("group message produced %d sends, want 0 (ignored per req 18.1)", rec.count())
 	}
-	if domains, _ := b.io.GetUserDomains(context.Background(), "ou_user"); len(domains) != 0 {
+	if domains, _ := b.io.GetUserDomains(context.Background(), b.AppID(), "ou_user"); len(domains) != 0 {
 		t.Errorf("group message must not bind a domain, got %v", domains)
 	}
 }
@@ -140,7 +140,7 @@ func TestOnMessage_FirstCommandExecutesNotSwallowed(t *testing.T) {
 	if oc != dedup.Committed || err != nil {
 		t.Fatalf("first command: outcome=%v err=%v", oc, err)
 	}
-	domains, _ := b.io.GetUserDomains(ctx, "ou_user")
+	domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_user")
 	if len(domains) != 1 || domains[0] != "example.com" {
 		t.Fatalf("first-message /bind did not bind: domains=%v", domains)
 	}
@@ -231,20 +231,57 @@ func TestOnBotMenu_QuickStartBindsDefault(t *testing.T) {
 	if oc != dedup.Committed || err != nil {
 		t.Fatalf("menu quick_start: outcome=%v err=%v", oc, err)
 	}
-	domains, _ := b.io.GetUserDomains(ctx, "ou_user")
+	domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_user")
 	if len(domains) != 1 {
 		t.Fatalf("quick start bound %d domains, want 1", len(domains))
 	}
-	// Quick start allocates under default_mail_domain (the allocation parent),
-	// never under mail_domain (which is the MX target / SMTP greeting host only).
-	if !strings.HasSuffix(domains[0], "."+b.cfg.DefaultMailDomain) {
-		t.Errorf("quick start domain %q is not a subdomain of default_mail_domain %q", domains[0], b.cfg.DefaultMailDomain)
+	// Quick start allocates under THIS App's default_mail_domain (the allocation
+	// parent), never under its mail_domain (the MX target / SMTP greeting host
+	// only) and never under another App's parent (requirements 1.5, 1.6, 6.7).
+	if !strings.HasSuffix(domains[0], "."+b.app.DefaultMailDomain) {
+		t.Errorf("quick start domain %q is not a subdomain of app %s's default_mail_domain %q",
+			domains[0], b.AppID(), b.app.DefaultMailDomain)
 	}
-	if strings.HasSuffix(domains[0], "."+b.cfg.MailDomain) {
-		t.Errorf("quick start domain %q was allocated under mail_domain %q; mail_domain must never be used for allocation", domains[0], b.cfg.MailDomain)
+	if strings.HasSuffix(domains[0], "."+b.app.MailDomain) {
+		t.Errorf("quick start domain %q was allocated under mail_domain %q; mail_domain must never be used for allocation", domains[0], b.app.MailDomain)
 	}
 	if rec.count() == 0 {
 		t.Error("quick start sent no confirmation")
+	}
+}
+
+// TestOnBotMenu_QuickStartUsesTheReceivingAppsParent is the App dimension of
+// quick start (requirements 6.7, 12.7): the allocation parent comes from the App
+// that owns the connection which delivered the menu tap, so the SAME open_id
+// tapping Quick Start on two Apps gets two domains under two different parents,
+// and neither domain appears in the other App's list.
+func TestOnBotMenu_QuickStartUsesTheReceivingAppsParent(t *testing.T) {
+	a, bb, _, _ := newCommandBotPair(t)
+	ctx := context.Background()
+	const user = "ou_shared"
+
+	for _, bot := range []*Bot{a, bb} {
+		if oc, err := bot.onBotMenu(ctx, botMenu(user, menuKeyQuickStart)); oc != dedup.Committed || err != nil {
+			t.Fatalf("app %s quick_start: outcome=%v err=%v", bot.AppID(), oc, err)
+		}
+	}
+
+	aDomains, err := a.io.GetUserDomains(ctx, a.AppID(), user)
+	if err != nil || len(aDomains) != 1 {
+		t.Fatalf("app-a domains = %v (err=%v), want exactly 1", aDomains, err)
+	}
+	bDomains, err := bb.io.GetUserDomains(ctx, bb.AppID(), user)
+	if err != nil || len(bDomains) != 1 {
+		t.Fatalf("app-b domains = %v (err=%v), want exactly 1", bDomains, err)
+	}
+	if !strings.HasSuffix(aDomains[0], "."+a.app.DefaultMailDomain) {
+		t.Errorf("app-a allocated %q, want a subdomain of %q", aDomains[0], a.app.DefaultMailDomain)
+	}
+	if !strings.HasSuffix(bDomains[0], "."+bb.app.DefaultMailDomain) {
+		t.Errorf("app-b allocated %q, want a subdomain of %q", bDomains[0], bb.app.DefaultMailDomain)
+	}
+	if aDomains[0] == bDomains[0] {
+		t.Fatalf("both Apps allocated the same domain %q; `domain` is globally unique", aDomains[0])
 	}
 }
 
@@ -346,7 +383,7 @@ func TestOnCardAction_NavigationUpdatesInPlace(t *testing.T) {
 		{
 			name: "blocked_domains list",
 			seed: func(t *testing.T, b *Bot) {
-				if _, err := b.io.BlockDomain(ctx, "ou_user", "evil.com"); err != nil {
+				if _, err := b.io.BlockDomain(ctx, b.AppID(), "ou_user", "evil.com"); err != nil {
 					t.Fatalf("seed block domain: %v", err)
 				}
 			},
@@ -411,8 +448,8 @@ func TestOnCardAction_NavigationUpdatesInPlace(t *testing.T) {
 // mustBind is a tiny seed helper: bind a domain for an operator or fail the test.
 func mustBind(t *testing.T, b *Bot, operator, domain string) {
 	t.Helper()
-	if _, err := b.io.Bind(context.Background(), operator, domain); err != nil {
-		t.Fatalf("seed bind %q for %s: %v", domain, operator, err)
+	if _, err := b.io.Bind(context.Background(), b.AppID(), operator, domain); err != nil {
+		t.Fatalf("seed bind %q for %s in app %s: %v", domain, operator, b.AppID(), err)
 	}
 }
 
@@ -421,7 +458,7 @@ func TestOnCardAction_DismissYesEnforcesOwnership(t *testing.T) {
 	ctx := context.Background()
 
 	// ou_owner owns the domain; ou_attacker attempts dismiss_yes on it.
-	if _, err := b.io.Bind(ctx, "ou_owner", "victim.com"); err != nil {
+	if _, err := b.io.Bind(ctx, b.AppID(), "ou_owner", "victim.com"); err != nil {
 		t.Fatalf("seed owner bind: %v", err)
 	}
 	resp, oc, err := b.onCardAction(ctx, cardAction("ou_attacker",
@@ -433,7 +470,7 @@ func TestOnCardAction_DismissYesEnforcesOwnership(t *testing.T) {
 		t.Fatalf("cross-user dismiss_yes toast = %v, want 'not yours'", resp)
 	}
 	// Requirement 17.3: the victim's domain must be untouched.
-	if domains, _ := b.io.GetUserDomains(ctx, "ou_owner"); len(domains) != 1 || domains[0] != "victim.com" {
+	if domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_owner"); len(domains) != 1 || domains[0] != "victim.com" {
 		t.Errorf("owner's domain was affected by another user: %v", domains)
 	}
 }
@@ -441,7 +478,7 @@ func TestOnCardAction_DismissYesEnforcesOwnership(t *testing.T) {
 func TestOnCardAction_DismissYesOwnerSucceeds(t *testing.T) {
 	b, _ := newCommandBot(t)
 	ctx := context.Background()
-	if _, err := b.io.Bind(ctx, "ou_user", "mine.com"); err != nil {
+	if _, err := b.io.Bind(ctx, b.AppID(), "ou_user", "mine.com"); err != nil {
 		t.Fatalf("seed bind: %v", err)
 	}
 	resp, oc, err := b.onCardAction(ctx, cardAction("ou_user",
@@ -452,8 +489,40 @@ func TestOnCardAction_DismissYesOwnerSucceeds(t *testing.T) {
 	if resp == nil || resp.Toast == nil || resp.Toast.Content != i18n.T("toast_unbound", "en") {
 		t.Fatalf("owner dismiss_yes toast = %v, want unbound", resp)
 	}
-	if domains, _ := b.io.GetUserDomains(ctx, "ou_user"); len(domains) != 0 {
+	if domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_user"); len(domains) != 0 {
 		t.Errorf("domain not unbound: %v", domains)
+	}
+}
+
+// TestOnCardAction_DismissYesIsScopedToTheReceivingApp is the App dimension of
+// requirement 7.2: a domain bound under app-b is invisible to app-a, so app-a's
+// dismiss_yes for the SAME open_id and the SAME domain deletes nothing and app-b's
+// binding survives byte-for-byte. The App_ID comes from the receiving connection,
+// never from the (untrusted) card value (requirements 7.1, 12.7).
+func TestOnCardAction_DismissYesIsScopedToTheReceivingApp(t *testing.T) {
+	a, bb, _, _ := newCommandBotPair(t)
+	ctx := context.Background()
+	const user = "ou_shared"
+
+	if _, err := bb.io.Bind(ctx, bb.AppID(), user, "bonly.example"); err != nil {
+		t.Fatalf("seed app-b bind: %v", err)
+	}
+
+	// The same open_id taps Dismiss on app-a's card, and even smuggles app-b's
+	// App_ID into the value — which must be ignored entirely.
+	resp, oc, err := a.onCardAction(ctx, cardAction(user, map[string]interface{}{
+		"action": actionDismissYes,
+		"domain": "bonly.example",
+		"app_id": bb.AppID(), // forged; must never be read
+	}))
+	if oc != dedup.Committed || err != nil {
+		t.Fatalf("cross-app dismiss_yes: outcome=%v err=%v", oc, err)
+	}
+	if resp == nil || resp.Toast == nil || resp.Toast.Content != i18n.T("toast_domain_not_yours", "en") {
+		t.Fatalf("cross-app dismiss_yes toast = %v, want 'not yours'", resp)
+	}
+	if domains, _ := bb.io.GetUserDomains(ctx, bb.AppID(), user); len(domains) != 1 || domains[0] != "bonly.example" {
+		t.Errorf("app-b binding was affected by an app-a dismiss: %v (req 7.2)", domains)
 	}
 }
 
@@ -469,7 +538,7 @@ func TestOnCardAction_BindSubmitFromForm(t *testing.T) {
 	if resp == nil || resp.Toast == nil {
 		t.Fatalf("bind_submit must return a toast, got %v", resp)
 	}
-	if domains, _ := b.io.GetUserDomains(ctx, "ou_user"); len(domains) != 1 || domains[0] != "form.example" {
+	if domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_user"); len(domains) != 1 || domains[0] != "form.example" {
 		t.Errorf("bind_submit domains = %v, want [form.example]", domains)
 	}
 }
@@ -485,7 +554,7 @@ func TestOnCardAction_SetLangPersistsManual(t *testing.T) {
 	if resp == nil || resp.Toast == nil || resp.Toast.Content != i18n.T("lang_set", "zh") {
 		t.Fatalf("set_lang toast = %v, want zh confirmation", resp)
 	}
-	lang, source, found, err := b.io.GetUserLang(ctx, "ou_user")
+	lang, source, found, err := b.io.GetUserLang(ctx, b.AppID(), "ou_user")
 	if err != nil || !found || lang != config.LangZH || source != db.LangSourceManual {
 		t.Fatalf("stored lang = (%q,%q,%v,%v), want (zh,manual,true,nil)", lang, source, found, err)
 	}
@@ -554,11 +623,11 @@ func TestOnCardAction_ConsecutivePaginationUpdatesInPlace(t *testing.T) {
 func TestDetectLang_DBPreferenceWins(t *testing.T) {
 	b, _ := newCommandBot(t)
 	ctx := context.Background()
-	if err := b.io.SetUserLang(ctx, "ou_user", config.LangZH, db.LangSourceManual); err != nil {
+	if err := b.io.SetUserLang(ctx, b.AppID(), "ou_user", config.LangZH, db.LangSourceManual); err != nil {
 		t.Fatalf("seed manual lang: %v", err)
 	}
 	// Even with an English event locale, the stored manual preference wins.
-	if got := b.detectLang(ctx, "ou_user", "en_US"); got != config.LangZH {
+	if got := b.detectLang(ctx, b.AppID(), "ou_user", "en_US"); got != config.LangZH {
 		t.Errorf("detectLang = %q, want zh (DB preference wins)", got)
 	}
 }
@@ -566,10 +635,10 @@ func TestDetectLang_DBPreferenceWins(t *testing.T) {
 func TestDetectLang_AutoPersistFromLocale(t *testing.T) {
 	b, _ := newCommandBot(t)
 	ctx := context.Background()
-	if got := b.detectLang(ctx, "ou_user", "zh_CN"); got != config.LangZH {
+	if got := b.detectLang(ctx, b.AppID(), "ou_user", "zh_CN"); got != config.LangZH {
 		t.Errorf("detectLang(zh_CN) = %q, want zh", got)
 	}
-	lang, source, found, err := b.io.GetUserLang(ctx, "ou_user")
+	lang, source, found, err := b.io.GetUserLang(ctx, b.AppID(), "ou_user")
 	if err != nil || !found || lang != config.LangZH || source != db.LangSourceAuto {
 		t.Fatalf("auto-persisted lang = (%q,%q,%v,%v), want (zh,auto,true,nil)", lang, source, found, err)
 	}
@@ -579,12 +648,39 @@ func TestDetectLang_MissingLocaleUsesDefaultNoDBWrite(t *testing.T) {
 	b, _ := newCommandBot(t)
 	ctx := context.Background()
 	// No stored preference and no event locale (menu / card callback path).
-	if got := b.detectLang(ctx, "ou_user", ""); got != b.cfg.DefaultLang {
+	if got := b.detectLang(ctx, b.AppID(), "ou_user", ""); got != b.cfg.DefaultLang {
 		t.Errorf("detectLang(no locale) = %q, want default %q", got, b.cfg.DefaultLang)
 	}
 	// Requirement 9.3: a missing locale must NOT persist anything.
-	if _, _, found, _ := b.io.GetUserLang(ctx, "ou_user"); found {
+	if _, _, found, _ := b.io.GetUserLang(ctx, b.AppID(), "ou_user"); found {
 		t.Error("detectLang persisted a preference despite a missing locale")
+	}
+}
+
+// TestDetectLang_IsAppScoped locks requirement 12.4: the language preference is
+// keyed by (App_ID, open_id), so a preference stored for app-a's user is invisible
+// to app-b's identically-named user, and app-b's own auto-detection writes only
+// its own row.
+func TestDetectLang_IsAppScoped(t *testing.T) {
+	a, bb, _, _ := newCommandBotPair(t)
+	ctx := context.Background()
+	const user = "ou_shared"
+
+	if err := a.io.SetUserLang(ctx, a.AppID(), user, config.LangZH, db.LangSourceManual); err != nil {
+		t.Fatalf("seed app-a manual lang: %v", err)
+	}
+	// app-b has no row for this open_id, so an en_US locale resolves to en for it
+	// while app-a keeps its stored zh.
+	if got := bb.detectLang(ctx, bb.AppID(), user, "en_US"); got != config.LangEN {
+		t.Errorf("app-b detectLang = %q, want en (app-a's preference must not leak)", got)
+	}
+	if lang, source, found, err := a.io.GetUserLang(ctx, a.AppID(), user); err != nil || !found ||
+		lang != config.LangZH || source != db.LangSourceManual {
+		t.Errorf("app-a lang after app-b's detection = (%q,%q,%v,%v), want (zh,manual,true,nil)", lang, source, found, err)
+	}
+	if lang, source, found, err := bb.io.GetUserLang(ctx, bb.AppID(), user); err != nil || !found ||
+		lang != config.LangEN || source != db.LangSourceAuto {
+		t.Errorf("app-b lang = (%q,%q,%v,%v), want (en,auto,true,nil)", lang, source, found, err)
 	}
 }
 
@@ -612,7 +708,7 @@ func TestOnMessage_MissingLocaleDoesNotWriteLang(t *testing.T) {
 	if _, err := b.onMessage(ctx, p2pMessage("ou_user", "")); err != nil {
 		t.Fatalf("onMessage: %v", err)
 	}
-	if _, _, found, _ := b.io.GetUserLang(ctx, "ou_user"); found {
+	if _, _, found, _ := b.io.GetUserLang(ctx, b.AppID(), "ou_user"); found {
 		t.Error("onMessage persisted a language preference from a locale-less message")
 	}
 }
@@ -628,7 +724,7 @@ func TestOnMessage_MissingLocaleDoesNotWriteLang(t *testing.T) {
 func TestOnCardAction_IgnoresForgedIdentityInValue(t *testing.T) {
 	b, _ := newCommandBot(t)
 	ctx := context.Background()
-	if _, err := b.io.Bind(ctx, "ou_owner", "victim.com"); err != nil {
+	if _, err := b.io.Bind(ctx, b.AppID(), "ou_owner", "victim.com"); err != nil {
 		t.Fatalf("seed owner bind: %v", err)
 	}
 
@@ -638,6 +734,7 @@ func TestOnCardAction_IgnoresForgedIdentityInValue(t *testing.T) {
 		"open_id":  "ou_owner", // forged; must be ignored
 		"operator": "ou_owner", // forged; must be ignored
 		"user_id":  "ou_owner", // forged; must be ignored
+		"app_id":   testAppBID, // forged App_ID; ownership comes from the connection
 	}))
 	if oc != dedup.Committed || err != nil {
 		t.Fatalf("forged-identity dismiss_yes: outcome=%v err=%v", oc, err)
@@ -645,7 +742,7 @@ func TestOnCardAction_IgnoresForgedIdentityInValue(t *testing.T) {
 	if resp == nil || resp.Toast == nil || resp.Toast.Content != i18n.T("toast_domain_not_yours", "en") {
 		t.Fatalf("forged-identity toast = %v, want 'not yours'", resp)
 	}
-	if domains, _ := b.io.GetUserDomains(ctx, "ou_owner"); len(domains) != 1 || domains[0] != "victim.com" {
+	if domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_owner"); len(domains) != 1 || domains[0] != "victim.com" {
 		t.Errorf("victim domain affected by forged identity: %v", domains)
 	}
 }
@@ -658,7 +755,7 @@ func TestOnCardAction_IgnoresForgedIdentityInValue(t *testing.T) {
 func TestOnCardAction_UnblockIsOperatorScoped(t *testing.T) {
 	b, _ := newCommandBot(t)
 	ctx := context.Background()
-	if _, err := b.io.BlockSender(ctx, "ou_b", "spam@evil.com"); err != nil {
+	if _, err := b.io.BlockSender(ctx, b.AppID(), "ou_b", "spam@evil.com"); err != nil {
 		t.Fatalf("seed block for ou_b: %v", err)
 	}
 
@@ -671,12 +768,46 @@ func TestOnCardAction_UnblockIsOperatorScoped(t *testing.T) {
 		t.Fatalf("unblock must return a toast, got %v", resp)
 	}
 	// Requirement 17.3: ou_b's block must be untouched by ou_a's unblock.
-	if list, _ := b.io.GetBlockedSenders(ctx, "ou_b"); len(list) != 1 || list[0] != "spam@evil.com" {
+	if list, _ := b.io.GetBlockedSenders(ctx, b.AppID(), "ou_b"); len(list) != 1 || list[0] != "spam@evil.com" {
 		t.Errorf("ou_b's block was affected by another user's unblock: %v", list)
 	}
 	// ou_a never had a block; its list stays empty.
-	if list, _ := b.io.GetBlockedSenders(ctx, "ou_a"); len(list) != 0 {
+	if list, _ := b.io.GetBlockedSenders(ctx, b.AppID(), "ou_a"); len(list) != 0 {
 		t.Errorf("ou_a block list = %v, want empty", list)
+	}
+}
+
+// TestOnCardAction_UnblockIsAppScoped is the App-dimension counterpart of the
+// operator scoping above (requirements 12.6, 12.8): the SAME open_id unblocking
+// through app-a cannot remove its own block held under app-b, and app-a's card
+// reports no information about the other App's entry.
+func TestOnCardAction_UnblockIsAppScoped(t *testing.T) {
+	a, bb, _, _ := newCommandBotPair(t)
+	ctx := context.Background()
+	const user = "ou_shared"
+
+	if _, err := bb.io.BlockSender(ctx, bb.AppID(), user, "spam@evil.com"); err != nil {
+		t.Fatalf("seed app-b block: %v", err)
+	}
+
+	resp, oc, err := a.onCardAction(ctx, cardAction(user,
+		map[string]interface{}{"action": actionUnblockSender, "target": "spam@evil.com"}))
+	if oc != dedup.Committed || err != nil {
+		t.Fatalf("cross-app unblock: outcome=%v err=%v", oc, err)
+	}
+	if resp == nil || resp.Toast == nil {
+		t.Fatalf("unblock must return a toast, got %v", resp)
+	}
+	for _, leak := range []string{bb.AppID(), bb.app.Name} {
+		if strings.Contains(resp.Toast.Content, leak) {
+			t.Errorf("unblock toast leaks %q: %q", leak, resp.Toast.Content)
+		}
+	}
+	if list, _ := bb.io.GetBlockedSenders(ctx, bb.AppID(), user); len(list) != 1 || list[0] != "spam@evil.com" {
+		t.Errorf("app-b block list after app-a's unblock = %v, want [spam@evil.com] (req 12.8)", list)
+	}
+	if list, _ := a.io.GetBlockedSenders(ctx, a.AppID(), user); len(list) != 0 {
+		t.Errorf("app-a block list = %v, want empty", list)
 	}
 }
 
@@ -721,7 +852,7 @@ func TestOnMessage_NonP2PChatTypesIgnored(t *testing.T) {
 			if rec.count() != 0 {
 				t.Errorf("chat_type %q produced %d sends, want 0 (req 18.1)", chatType, rec.count())
 			}
-			if domains, _ := b.io.GetUserDomains(ctx, "ou_user"); len(domains) != 0 {
+			if domains, _ := b.io.GetUserDomains(ctx, b.AppID(), "ou_user"); len(domains) != 0 {
 				t.Errorf("chat_type %q bound a domain, want none", chatType)
 			}
 		})

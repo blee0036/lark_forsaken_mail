@@ -83,3 +83,54 @@ func TestSendFile_MessageStepNonZeroBusinessCodeIsError(t *testing.T) {
 		t.Errorf("message calls = %d, want 1", messageCalls)
 	}
 }
+
+// --- per-App Sender wiring (requirements 9.1, 9.5, 10.5, 11.2) --------------
+
+// TestSender_PerAppInstanceIsRegisteredUnderItsOwnAppID is the App-dimension wire
+// assertion for the outbound path: each Bot exposes its OWN Sender, that exact
+// instance is what the App_Registry hands out for that App_ID, and a send through
+// one App's Sender is observable ONLY on that App's transport. Together those three
+// facts are what make "one App's mail / broadcast can never leave through another
+// App's credentials" checkable rather than merely intended.
+//
+// It also pins requirement 9.5's ordering consequence: the Sender exists and is
+// registered before any WebSocket is started (no Start is called here at all).
+func TestSender_PerAppInstanceIsRegisteredUnderItsOwnAppID(t *testing.T) {
+	a, bb, recA, recB := newCommandBotPair(t)
+	ctx := context.Background()
+
+	// No component instance is shared between the two App_IDs (requirement 9.1).
+	if a.sender == bb.sender {
+		t.Fatal("the two Apps share one Sender; each App must have its own (req 9.1)")
+	}
+	if a.apiClient == bb.apiClient {
+		t.Fatal("the two Apps share one HTTP API client (req 9.1)")
+	}
+
+	// The registry hands out THIS App's Sender for THIS App_ID, and nothing else.
+	for _, bot := range []*Bot{a, bb} {
+		rt, ok := bot.io.Registry().Get(bot.AppID())
+		if !ok || rt == nil {
+			t.Fatalf("no runtime registered for app %q (req 9.5)", bot.AppID())
+		}
+		if rt.Sender != bot.Sender() {
+			t.Errorf("app %q registry Sender is not that Bot's own Sender (req 10.5)", bot.AppID())
+		}
+	}
+
+	// A send through app-a's registered Sender is recorded only by app-a's
+	// transport: app-b's is untouched.
+	rtA, _ := a.io.Registry().Get(a.AppID())
+	if err := rtA.Sender.SendText(ctx, "ou_target", "hello from app-a"); err != nil {
+		t.Fatalf("send through app-a's Sender: %v", err)
+	}
+	if recA.count() != 1 {
+		t.Fatalf("app-a recorded %d sends, want 1", recA.count())
+	}
+	if got := recA.last(t); got.ReceiveID != "ou_target" || got.MsgType != "text" {
+		t.Errorf("app-a recorded (receive_id=%q, msg_type=%q), want (ou_target, text)", got.ReceiveID, got.MsgType)
+	}
+	if recB.count() != 0 {
+		t.Errorf("app-b recorded %d sends, want 0: one App's send must not traverse another's transport", recB.count())
+	}
+}

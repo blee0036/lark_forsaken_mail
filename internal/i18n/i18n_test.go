@@ -1,6 +1,8 @@
 package i18n
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -198,4 +200,250 @@ func TestIsZh(t *testing.T) {
 			t.Errorf("isZh(%q) = true, want false", l)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Multi-app support keys (task 14.1) — requirements 10.6 / 10.17
+// ---------------------------------------------------------------------------
+
+// verbRe matches a single fmt verb, tolerating flags / width / precision
+// between the '%' and the verb letter. "%%" (an escaped percent) also matches
+// and is filtered out by fmtVerbs.
+var verbRe = regexp.MustCompile(`%[-#+ 0-9.*']*[a-zA-Z%]`)
+
+// fmtVerbs returns the fmt verbs of a template in order, normalized to their
+// verb letter (e.g. "a `%s` — %d/%d" -> ["%s", "%d", "%d"]). Escaped "%%" is
+// not a verb and is skipped. It is used to compare the placeholder shape of the
+// EN and ZH sides of a catalog entry.
+func fmtVerbs(s string) []string {
+	out := []string{}
+	for _, m := range verbRe.FindAllString(s, -1) {
+		if m == "%%" {
+			continue
+		}
+		out = append(out, "%"+m[len(m)-1:])
+	}
+	return out
+}
+
+// argsForVerbs builds one distinguishable argument per verb so a rendered
+// template can be checked for leftover / surplus verbs.
+func argsForVerbs(verbs []string) []any {
+	args := make([]any, 0, len(verbs))
+	for i, v := range verbs {
+		if v == "%d" {
+			args = append(args, i+1)
+			continue
+		}
+		args = append(args, fmt.Sprintf("arg%d", i))
+	}
+	return args
+}
+
+// multiAppKeys is the authoritative shape of the keys added or renamed for
+// multi-app support (task 14.1): the key plus the exact ordered verb list that
+// BOTH languages must carry.
+//
+// Note on broadcast_replay: it carries FIVE verbs — request_id, status, then
+// the three counts — because requirement 10.9 requires the idempotent-replay
+// receipt to identify the request as well as report its state.
+var multiAppKeys = []struct {
+	key   string
+	verbs []string
+}{
+	// Broadcast authorization vs. configuration rejections (req 10.2 / 10.6).
+	{"broadcast_forbidden", nil},
+	{"broadcast_no_admin", nil},
+	// Per-app capacity / availability rejections (req 10.7 / 10.11).
+	{"broadcast_too_many_pending", nil},
+	{"broadcast_app_unavailable", nil},
+	// Quick Start default-domain allocation exhausted (req 6.12).
+	{"domain_default_unavailable", nil},
+	// Confirm / cancel racing an in-flight confirm.
+	{"broadcast_cancel_in_progress", nil},
+	{"broadcast_confirm_in_progress", nil},
+	// Idempotent-replay receipt: request_id, status, total, sent, failed.
+	{"broadcast_replay", []string{"%s", "%s", "%d", "%d", "%d"}},
+	// Terminal notifications: request_id, total, sent, failed (req 10.16, 10.9).
+	{"broadcast_terminal_done", []string{"%s", "%d", "%d", "%d"}},
+	{"broadcast_terminal_failed", []string{"%s", "%d", "%d", "%d"}},
+	{"broadcast_terminal_interrupted", []string{"%s", "%d", "%d", "%d"}},
+}
+
+// TestMultiAppKeysBilingual verifies that every multi-app key exists and
+// resolves to a non-empty string in both en and zh — no key may rely on the
+// English fallback (requirement 10.6 needs its own wording in both languages).
+func TestMultiAppKeysBilingual(t *testing.T) {
+	for _, tc := range multiAppKeys {
+		t.Run(tc.key, func(t *testing.T) {
+			if !Has(tc.key) {
+				t.Fatalf("key %q is missing from the catalog", tc.key)
+			}
+			entry := texts[tc.key]
+			if strings.TrimSpace(entry.EN) == "" {
+				t.Errorf("key %q has empty EN text", tc.key)
+			}
+			if strings.TrimSpace(entry.ZH) == "" {
+				t.Errorf("key %q has empty ZH text", tc.key)
+			}
+			// T must return each language's own string, not a fallback.
+			if got := T(tc.key, "en"); got != entry.EN {
+				t.Errorf("T(%q, en) = %q, want %q", tc.key, got, entry.EN)
+			}
+			if got := T(tc.key, "zh"); got != entry.ZH {
+				t.Errorf("T(%q, zh) = %q, want %q", tc.key, got, entry.ZH)
+			}
+			if entry.EN == entry.ZH {
+				t.Errorf("key %q has identical EN and ZH text %q, expected a translated Chinese string", tc.key, entry.EN)
+			}
+		})
+	}
+}
+
+// TestMultiAppKeysVerbShape verifies that each multi-app key carries exactly the
+// documented verbs, in the same order, in BOTH languages — so a single Tf call
+// site can format either language with one argument list — and that formatting
+// with that argument list leaves no unfilled verb and no fmt error marker.
+func TestMultiAppKeysVerbShape(t *testing.T) {
+	for _, tc := range multiAppKeys {
+		t.Run(tc.key, func(t *testing.T) {
+			entry := texts[tc.key]
+			want := tc.verbs
+			if want == nil {
+				want = []string{}
+			}
+
+			enVerbs := fmtVerbs(entry.EN)
+			zhVerbs := fmtVerbs(entry.ZH)
+			if !equalStrings(enVerbs, want) {
+				t.Errorf("key %q EN verbs = %v, want %v (text %q)", tc.key, enVerbs, want, entry.EN)
+			}
+			if !equalStrings(zhVerbs, want) {
+				t.Errorf("key %q ZH verbs = %v, want %v (text %q)", tc.key, zhVerbs, want, entry.ZH)
+			}
+
+			args := argsForVerbs(want)
+			for _, lang := range []string{"en", "zh"} {
+				got := Tf(tc.key, lang, args...)
+				if got == "" {
+					t.Fatalf("Tf(%q, %s) = empty", tc.key, lang)
+				}
+				if left := fmtVerbs(got); len(left) != 0 {
+					t.Errorf("Tf(%q, %s) = %q, still contains unfilled verbs %v", tc.key, lang, got, left)
+				}
+				if strings.Contains(got, "%!") {
+					t.Errorf("Tf(%q, %s) = %q, contains a fmt error marker (argument count mismatch)", tc.key, lang, got)
+				}
+			}
+		})
+	}
+}
+
+// TestBroadcastNoAdminDistinctFromForbidden enforces requirement 10.17: the
+// "this app has no administrator configured" rejection (req 10.6) and the "you
+// are not the administrator" rejection (req 10.2) must be distinguishable on the
+// user side, in each language.
+func TestBroadcastNoAdminDistinctFromForbidden(t *testing.T) {
+	noAdmin := texts["broadcast_no_admin"]
+	forbidden := texts["broadcast_forbidden"]
+
+	if noAdmin.EN == forbidden.EN {
+		t.Errorf("broadcast_no_admin and broadcast_forbidden share the same EN text %q; requirement 10.17 needs them distinguishable", noAdmin.EN)
+	}
+	if noAdmin.ZH == forbidden.ZH {
+		t.Errorf("broadcast_no_admin and broadcast_forbidden share the same ZH text %q; requirement 10.17 needs them distinguishable", noAdmin.ZH)
+	}
+	// Same through the public lookup, for every language family.
+	for _, lang := range []string{"en", "zh", "zh-Hans", "fr", ""} {
+		if T("broadcast_no_admin", lang) == T("broadcast_forbidden", lang) {
+			t.Errorf("T(broadcast_no_admin, %q) == T(broadcast_forbidden, %q); the two rejection reasons must differ", lang, lang)
+		}
+	}
+
+	// The renamed key replaced the old one outright: no stale alias survives.
+	if Has("broadcast_not_admin") {
+		t.Error("stale key broadcast_not_admin is still in the catalog; it was renamed to broadcast_forbidden")
+	}
+}
+
+// TestMultiAppKeysDoNotLeakAppIdentity verifies that no multi-app message text
+// exposes app-scoped identifiers. Per-app diagnostics (App_ID, admin_open_id,
+// pending counts) belong in logs; a user-facing receipt must not hint that other
+// apps exist (requirements 10.2, 10.9).
+func TestMultiAppKeysDoNotLeakAppIdentity(t *testing.T) {
+	forbidden := []string{"app=", "app_id", "open_id", "ou_"}
+	for _, tc := range multiAppKeys {
+		t.Run(tc.key, func(t *testing.T) {
+			entry := texts[tc.key]
+			for _, v := range []string{entry.EN, entry.ZH} {
+				lower := strings.ToLower(v)
+				for _, bad := range forbidden {
+					if strings.Contains(lower, bad) {
+						t.Errorf("key %q leaks app-scoped identifier %q in %q", tc.key, bad, v)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestBroadcastReceiptArgOrder pins the argument ORDER of the receipts that
+// carry a request_id plus counts (requirements 10.9, 10.16): one Tf argument
+// list must render correctly in both languages. Distinct, non-overlapping
+// numbers make the positional check unambiguous.
+func TestBroadcastReceiptArgOrder(t *testing.T) {
+	const (
+		reqID  = "req-abc-123"
+		status = "running"
+		total  = 97
+		sent   = 61
+		failed = 25
+	)
+
+	for _, lang := range []string{"en", "zh"} {
+		// Replay receipt: request_id, status, total, sent, failed.
+		got := Tf("broadcast_replay", lang, reqID, status, total, sent, failed)
+		assertOrder(t, "broadcast_replay", lang, got, reqID, status, "97", "61", "25")
+
+		// Terminal notifications: request_id, total, sent, failed.
+		for _, key := range []string{
+			"broadcast_terminal_done",
+			"broadcast_terminal_failed",
+			"broadcast_terminal_interrupted",
+		} {
+			got := Tf(key, lang, reqID, total, sent, failed)
+			assertOrder(t, key, lang, got, reqID, "97", "61", "25")
+		}
+	}
+}
+
+// assertOrder checks that each substring appears in got, in the given order.
+func assertOrder(t *testing.T, key, lang, got string, subs ...string) {
+	t.Helper()
+	prev := -1
+	for _, sub := range subs {
+		idx := strings.Index(got, sub)
+		if idx < 0 {
+			t.Errorf("Tf(%s, %s) = %q, missing %q", key, lang, got, sub)
+			return
+		}
+		if idx <= prev {
+			t.Errorf("Tf(%s, %s) = %q, %q appears out of order (expected order %v)", key, lang, got, sub, subs)
+			return
+		}
+		prev = idx
+	}
+}
+
+// equalStrings reports whether two string slices are element-wise equal.
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

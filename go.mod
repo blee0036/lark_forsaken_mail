@@ -34,3 +34,7 @@ require (
 	golang.org/x/net v0.53.0
 	golang.org/x/text v0.36.0
 )
+
+// property-based testing（测试专用）：全部属性测试统一使用
+// gopter.DefaultTestParameters() 并设置 MinSuccessfulTests = 100。
+require github.com/leanovate/gopter v0.2.11

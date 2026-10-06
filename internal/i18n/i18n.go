@@ -299,6 +299,15 @@ var texts = map[string]LangTexts{
 		EN: "Could not create a default domain automatically. Please try Add Domain or `/bind <domain>`.",
 		ZH: "自动创建默认域名失败。请尝试「新增域名」或使用 `/bind <域名>`。",
 	},
+	// domain_default_unavailable is shown when Quick Start exhausted all of its
+	// candidate attempts because every generated name collided with an existing
+	// domain, so no default domain could be allocated (requirement 6.12). The
+	// attempt count and App_ID go to the error log only; the receipt says nothing
+	// about who holds the colliding domains.
+	"domain_default_unavailable": {
+		EN: "Could not allocate a default domain right now. Please try again later, or bind your own domain.",
+		ZH: "暂时无法分配默认域名。请稍后重试，或绑定你自己的域名。",
+	},
 
 	// ---------------------------------------------------------------------
 	// Dismiss (unbind) confirmation (requirement 7.7)
@@ -428,9 +437,40 @@ var texts = map[string]LangTexts{
 		EN: "Broadcast message is too long.",
 		ZH: "广播内容过长。",
 	},
-	"broadcast_not_admin": {
+	// broadcast_forbidden is the AUTHORIZATION rejection: this app does have an
+	// administrator configured, but the operator is not it (requirement 10.2).
+	// The wording states only that the operator may not perform the action — it
+	// must never hint that other apps exist, name an App_ID / admin_open_id, or
+	// acknowledge that the operator is an administrator of some other app.
+	// It is deliberately worded differently from broadcast_no_admin so the two
+	// rejection reasons stay distinguishable on the user side (requirement 10.17).
+	"broadcast_forbidden": {
 		EN: "This action is available to administrators only.",
 		ZH: "此操作仅限管理员使用。",
+	},
+	// broadcast_no_admin is the CONFIGURATION rejection: the app that received
+	// the event has no admin_open_id configured, so no one can broadcast through
+	// it. Every broadcast entry checks this first and returns this text instead
+	// of the broadcast_forbidden "not authorized" wording (requirements 10.6,
+	// 10.17).
+	"broadcast_no_admin": {
+		EN: "No administrator is configured for this app, so broadcasting is unavailable.",
+		ZH: "该应用未配置管理员，无法使用广播功能。",
+	},
+	// broadcast_too_many_pending is returned when the app already holds the
+	// maximum number of live pending broadcasts, so a new one cannot be accepted
+	// (requirement 10.7). It is per-app, but the wording stays app-agnostic: no
+	// App_ID, no counts of other apps.
+	"broadcast_too_many_pending": {
+		EN: "Too many broadcasts are waiting for confirmation. Confirm or cancel one, or wait for them to expire, then try again.",
+		ZH: "待确认的广播过多。请先确认或取消其中一条，或等待其失效后再试。",
+	},
+	// broadcast_app_unavailable is returned when the receiving app has no usable
+	// sender registered, so the broadcast cannot be created (requirement 10.11).
+	// The diagnosis (App_ID + missing-sender reason) goes to the error log only.
+	"broadcast_app_unavailable": {
+		EN: "Broadcasting is temporarily unavailable, please try again later.",
+		ZH: "广播功能暂时不可用，请稍后再试。",
 	},
 	// broadcast_cancel_in_progress is shown when an admin taps Cancel but a
 	// confirm has already claimed the pending broadcast and its StartBroadcast is
@@ -450,6 +490,36 @@ var texts = map[string]LangTexts{
 	"broadcast_confirm_in_progress": {
 		EN: "This broadcast is already being processed, please wait.",
 		ZH: "该广播正在处理中，请稍候。",
+	},
+	// broadcast_replay is the idempotent-replay receipt: a broadcast for the same
+	// (App_ID, request_id) already exists, so nothing is sent again and the
+	// existing task's state is reported back (requirements 10.4, 10.9).
+	// Verb order (identical in both languages): request_id %s, current status %s,
+	// recipient total %d, delivered %d, failed %d. The App_ID that scopes the
+	// idempotency key is intentionally absent from the wording — it belongs in
+	// logs, not in a receipt.
+	"broadcast_replay": {
+		EN: "This broadcast `%s` already exists — status: `%s`.\nRecipients: %d, delivered: %d, failed: %d.",
+		ZH: "该广播 `%s` 已存在——当前状态：`%s`。\n收件人总数：%d，成功：%d，失败：%d。",
+	},
+	// broadcast_terminal_done / _failed / _interrupted are the terminal
+	// notifications pushed to the app's administrator when a broadcast task
+	// reaches done / failed / interrupted (requirement 10.16). They are the only
+	// channel that reports completion, so each one carries the request_id plus
+	// the three persisted counts (requirement 10.9).
+	// Verb order (identical in both languages): request_id %s, recipient total
+	// %d, delivered %d, failed %d. No App_ID / open_id appears in the wording.
+	"broadcast_terminal_done": {
+		EN: "✅ Broadcast `%s` complete.\nRecipients: %d, delivered: %d, failed: %d.",
+		ZH: "✅ 广播 `%s` 已完成。\n收件人总数：%d，成功：%d，失败：%d。",
+	},
+	"broadcast_terminal_failed": {
+		EN: "⚠️ Broadcast `%s` failed.\nRecipients: %d, delivered: %d, failed: %d.",
+		ZH: "⚠️ 广播 `%s` 发送失败。\n收件人总数：%d，成功：%d，失败：%d。",
+	},
+	"broadcast_terminal_interrupted": {
+		EN: "⚠️ Broadcast `%s` was interrupted.\nRecipients: %d, delivered: %d, failed: %d.",
+		ZH: "⚠️ 广播 `%s` 已中断。\n收件人总数：%d，成功：%d，失败：%d。",
 	},
 
 	// ---------------------------------------------------------------------

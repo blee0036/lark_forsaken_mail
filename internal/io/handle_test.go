@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"lark-forsaken-mail/internal/config"
 	"lark-forsaken-mail/internal/smtp"
 )
 
@@ -26,6 +27,10 @@ type recordedCall struct {
 // is done) so it behaves like a real sender under shutdown. HandleMail invokes
 // it synchronously in the test goroutine, but the mutex keeps it race-free if a
 // future test drives it concurrently.
+//
+// One instance is registered PER App (requirement 11.1), so "delivered through
+// this App's own Sender" is checked by asserting on that App's instance while the
+// other App's instance must stay untouched.
 type mockSender struct {
 	mu sync.Mutex
 
@@ -92,26 +97,70 @@ func (m *mockSender) fileNames() []string {
 	return names
 }
 
-// newHandleIO builds an IO wired to a fresh in-memory DB seeded with the given
-// domain->owner bindings, with contexts established, the domain map loaded, and
-// a fresh mockSender injected.
-func newHandleIO(t *testing.T, seed map[string]string) (*IO, *mockSender) {
+// sendCount is the total number of outbound calls this App's Sender received.
+func (m *mockSender) sendCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.textCalls) + len(m.cardCalls) + len(m.fileCalls)
+}
+
+// appFakes is ONE App's set of outbound test doubles, exactly mirroring the shape
+// of its AppRuntime: its own Sender, and its own Uploader — nil when that App
+// configured no upload endpoint (requirements 8.6, 11.3).
+type appFakes struct {
+	app      config.App
+	sender   *mockSender
+	uploader *fakeUploader
+}
+
+// newHandleIO builds an IO wired to a fresh DB seeded with the given
+// domain -> Owner bindings, with contexts established, the routing map loaded,
+// and one INDEPENDENT mockSender (plus a fakeUploader for the Apps that configure
+// an upload endpoint) registered PER App. The returned map is keyed by App_ID, so
+// a test asserts on the fakes of the App that owned the delivery and can prove the
+// other App's instances were never touched (requirements 8.3, 11.1, 11.2).
+func newHandleIO(t *testing.T, seed map[string]Owner) (*IO, map[string]*appFakes) {
 	t.Helper()
 	database, cfg := newTestDB(t)
 	ctx := context.Background()
-	for dom, uid := range seed {
-		if err := database.InsertDomain(ctx, dom, uid); err != nil {
+	for dom, own := range seed {
+		if err := database.InsertDomain(ctx, dom, own.AppID, own.LarkID); err != nil {
 			t.Fatalf("InsertDomain %s: %v", dom, err)
 		}
 	}
-	o := New(cfg, database)
-	o.SetContexts(ctx)
+	o := newIOOn(t, cfg, database)
 	if err := o.Init(ctx); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	ms := newMockSender()
-	o.SetSender(ms)
-	return o, ms
+
+	fakes := make(map[string]*appFakes, len(cfg.Apps()))
+	for _, app := range cfg.Apps() {
+		f := &appFakes{app: app, sender: newMockSender()}
+		// A nil Uploader must be a genuine nil interface, so it is only assigned
+		// for an App whose upload endpoint is configured.
+		var up Uploader
+		if app.HasUpload() {
+			f.uploader = &fakeUploader{}
+			up = f.uploader
+		}
+		registerApp(t, o, app.ID, f.sender, up)
+		fakes[app.ID] = f
+	}
+	return o, fakes
+}
+
+// newHandleIOForApp is the single-App shorthand the majority of the tests below
+// use: it seeds the bindings, registers every App's fakes, and returns the fakes
+// of the App under test together with the other App's Sender, which must stay
+// silent.
+func newHandleIOForApp(t *testing.T, appID string, seed map[string]Owner) (*IO, *mockSender, *fakeUploader) {
+	t.Helper()
+	o, fakes := newHandleIO(t, seed)
+	f, ok := fakes[appID]
+	if !ok {
+		t.Fatalf("newHandleIOForApp: app %q has no fakes", appID)
+	}
+	return o, f.sender, f.uploader
 }
 
 // mailWithEnvelope builds a minimal ParsedMail with the given MIME From and
@@ -131,20 +180,20 @@ func containsAddr(t *testing.T, payload, addr string) bool {
 	return strings.Contains(payload, addr)
 }
 
-// TestHandleMailMultiRCPTGroupedOnce covers requirement 1.4: several envelope
-// recipients owned by the same user produce a single delivery whose card shows
+// TestHandleMailMultiRCPTGroupedOnce covers requirement 8.2: several envelope
+// recipients owned by the same User_Key produce a single delivery whose card shows
 // all matched addresses.
 func TestHandleMailMultiRCPTGroupedOnce(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{
-		"one.example.com": "ou_1",
-		"two.example.com": "ou_1",
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{
+		"one.example.com": userKey(appA, "ou_1"),
+		"two.example.com": userKey(appA, "ou_1"),
 	})
 
 	mail := mailWithEnvelope("Sender <s@ext.com>", "a@one.example.com", "b@two.example.com")
 	o.HandleMail(mail)
 
 	if len(ms.cardCalls) != 1 {
-		t.Fatalf("card sends = %d, want exactly 1 (deliver once per user)", len(ms.cardCalls))
+		t.Fatalf("card sends = %d, want exactly 1 (deliver once per User_Key)", len(ms.cardCalls))
 	}
 	if ms.cardCalls[0].openID != "ou_1" {
 		t.Fatalf("delivered to %q, want ou_1", ms.cardCalls[0].openID)
@@ -155,11 +204,11 @@ func TestHandleMailMultiRCPTGroupedOnce(t *testing.T) {
 	}
 }
 
-// TestHandleMailRoutesByEnvelopeNotMIMETo covers requirement 1.3: routing uses
+// TestHandleMailRoutesByEnvelopeNotMIMETo covers requirement 8.1: routing uses
 // the envelope RCPT TO, so a forged MIME To that does not match is irrelevant
 // and delivery still goes to the envelope owner.
 func TestHandleMailRoutesByEnvelopeNotMIMETo(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 
 	mail := mailWithEnvelope("s@ext.com", "real@one.example.com")
 	mail.To = "victim@evil.example" // forged MIME To, unmapped
@@ -173,29 +222,29 @@ func TestHandleMailRoutesByEnvelopeNotMIMETo(t *testing.T) {
 
 // TestHandleMailMIMEToMatchEnvelopeMissSkipped is the complement of the routing
 // test: when only the (forged) MIME To matches but no envelope recipient does,
-// nothing is delivered (requirement 1.3/4.1).
+// nothing is delivered (requirements 8.1, 8.4).
 func TestHandleMailMIMEToMatchEnvelopeMissSkipped(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 
 	mail := mailWithEnvelope("s@ext.com", "nobody@unmapped.example")
 	mail.To = "real@one.example.com" // matches a binding, but only in MIME To
 
 	o.HandleMail(mail)
 
-	if len(ms.cardCalls)+len(ms.textCalls)+len(ms.fileCalls) != 0 {
+	if ms.sendCount() != 0 {
 		t.Fatalf("expected no delivery when only MIME To matches; got card=%d text=%d file=%d",
 			len(ms.cardCalls), len(ms.textCalls), len(ms.fileCalls))
 	}
 }
 
-// TestHandleMailUnmatchedRecipientSilentlySkipped covers requirement 4.1: an
+// TestHandleMailUnmatchedRecipientSilentlySkipped covers requirement 8.4: an
 // envelope recipient whose domain is not bound is silently skipped.
 func TestHandleMailUnmatchedRecipientSilentlySkipped(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 
 	o.HandleMail(mailWithEnvelope("s@ext.com", "x@nope.example"))
 
-	if len(ms.cardCalls)+len(ms.textCalls)+len(ms.fileCalls) != 0 {
+	if ms.sendCount() != 0 {
 		t.Fatalf("expected no delivery for unmatched recipient; got card=%d", len(ms.cardCalls))
 	}
 }
@@ -204,9 +253,9 @@ func TestHandleMailUnmatchedRecipientSilentlySkipped(t *testing.T) {
 // addresses is receiver-blocked, so delivery proceeds to the remaining one and
 // the blocked address is not shown.
 func TestHandleMailPartialReceiverBlock(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
-	if err := o.db.InsertBlockReceiver(ctx, "ou_1", "a@one.example.com"); err != nil {
+	if err := o.db.InsertBlockReceiver(ctx, appA, "ou_1", "a@one.example.com"); err != nil {
 		t.Fatalf("InsertBlockReceiver: %v", err)
 	}
 
@@ -225,69 +274,90 @@ func TestHandleMailPartialReceiverBlock(t *testing.T) {
 }
 
 // TestHandleMailAllReceiversBlocked covers requirement 6.1: when every hit
-// address is receiver-blocked, the user is skipped entirely.
+// address is receiver-blocked, the User_Key is skipped entirely.
 func TestHandleMailAllReceiversBlocked(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
 	for _, a := range []string{"a@one.example.com", "b@one.example.com"} {
-		if err := o.db.InsertBlockReceiver(ctx, "ou_1", a); err != nil {
+		if err := o.db.InsertBlockReceiver(ctx, appA, "ou_1", a); err != nil {
 			t.Fatalf("InsertBlockReceiver: %v", err)
 		}
 	}
 
 	o.HandleMail(mailWithEnvelope("s@ext.com", "a@one.example.com", "b@one.example.com"))
 
-	if n := len(ms.cardCalls) + len(ms.textCalls) + len(ms.fileCalls); n != 0 {
-		t.Fatalf("expected user skipped when all receivers blocked; got %d sends", n)
+	if n := ms.sendCount(); n != 0 {
+		t.Fatalf("expected User_Key skipped when all receivers blocked; got %d sends", n)
+	}
+}
+
+// TestHandleMailBlockListsAreAppScoped covers requirements 8.7 / 12.1: the block
+// list of the SAME open_id under another App_ID must not affect this delivery. The
+// receiver block is stored for (appB, ou_1) while the mail is routed to
+// (appA, ou_1), so the delivery must still happen.
+func TestHandleMailBlockListsAreAppScoped(t *testing.T) {
+	o, fakes := newHandleIO(t, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
+	ctx := context.Background()
+	if err := o.db.InsertBlockReceiver(ctx, appB, "ou_1", "a@one.example.com"); err != nil {
+		t.Fatalf("InsertBlockReceiver (other App): %v", err)
+	}
+
+	o.HandleMail(mailWithEnvelope("s@ext.com", "a@one.example.com"))
+
+	if got := len(fakes[appA].sender.cardCalls); got != 1 {
+		t.Fatalf("appA card sends = %d, want 1 (another App's block list must not apply)", got)
+	}
+	if got := fakes[appB].sender.sendCount(); got != 0 {
+		t.Fatalf("appB Sender received %d call(s); appA's mail must never use appB's Sender", got)
 	}
 }
 
 // TestHandleMailSenderBlocked covers requirement 6.2: a MIME From sender address
-// in the user's block list suppresses the whole delivery.
+// in the User_Key's block list suppresses the whole delivery.
 func TestHandleMailSenderBlocked(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
-	if err := o.db.InsertBlockSender(ctx, "ou_1", "spammer@bad.example"); err != nil {
+	if err := o.db.InsertBlockSender(ctx, appA, "ou_1", "spammer@bad.example"); err != nil {
 		t.Fatalf("InsertBlockSender: %v", err)
 	}
 
 	o.HandleMail(mailWithEnvelope("Spammer <spammer@bad.example>", "a@one.example.com"))
 
-	if n := len(ms.cardCalls) + len(ms.textCalls); n != 0 {
+	if n := ms.sendCount(); n != 0 {
 		t.Fatalf("expected delivery suppressed by sender block; got %d sends", n)
 	}
 }
 
 // TestHandleMailSenderDomainBlocked covers requirement 6.2: a MIME From sender
-// DOMAIN in the user's block list suppresses the whole delivery.
+// DOMAIN in the User_Key's block list suppresses the whole delivery.
 func TestHandleMailSenderDomainBlocked(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
-	if err := o.db.InsertBlockDomain(ctx, "ou_1", "bad.example"); err != nil {
+	if err := o.db.InsertBlockDomain(ctx, appA, "ou_1", "bad.example"); err != nil {
 		t.Fatalf("InsertBlockDomain: %v", err)
 	}
 
 	o.HandleMail(mailWithEnvelope("whoever@bad.example", "a@one.example.com"))
 
-	if n := len(ms.cardCalls) + len(ms.textCalls); n != 0 {
+	if n := ms.sendCount(); n != 0 {
 		t.Fatalf("expected delivery suppressed by domain block; got %d sends", n)
 	}
 }
 
 // TestHandleMailIDNSenderBlocked proves the P2-1 fix end to end: a blocked IDN
 // sender (stored punycode-normalized via the normal Block path) suppresses the
-// whole delivery, because the delivery-time extractor (senderTargets) now
-// normalizes the IDN From identically instead of missing it with an ASCII regex.
+// whole delivery, because the delivery-time extractor (senderTargets) normalizes
+// the IDN From identically instead of missing it with an ASCII regex.
 func TestHandleMailIDNSenderBlocked(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
-	if _, err := o.BlockSender(ctx, "ou_1", "alice@例子.公司"); err != nil {
+	if _, err := o.BlockSender(ctx, appA, "ou_1", "alice@例子.公司"); err != nil {
 		t.Fatalf("BlockSender(IDN): %v", err)
 	}
 
 	o.HandleMail(mailWithEnvelope("名字 <alice@例子.公司>", "a@one.example.com"))
 
-	if n := len(ms.cardCalls) + len(ms.textCalls); n != 0 {
+	if n := ms.sendCount(); n != 0 {
 		t.Fatalf("expected delivery suppressed by IDN sender block; got %d sends", n)
 	}
 }
@@ -295,15 +365,15 @@ func TestHandleMailIDNSenderBlocked(t *testing.T) {
 // TestHandleMailIDNSenderDomainBlocked is the domain-block complement: a blocked
 // IDN sender DOMAIN suppresses delivery for a bare IDN From (P2-1).
 func TestHandleMailIDNSenderDomainBlocked(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
-	if _, err := o.BlockDomain(ctx, "ou_1", "例子.公司"); err != nil {
+	if _, err := o.BlockDomain(ctx, appA, "ou_1", "例子.公司"); err != nil {
 		t.Fatalf("BlockDomain(IDN): %v", err)
 	}
 
 	o.HandleMail(mailWithEnvelope("whoever@例子.公司", "a@one.example.com"))
 
-	if n := len(ms.cardCalls) + len(ms.textCalls); n != 0 {
+	if n := ms.sendCount(); n != 0 {
 		t.Fatalf("expected delivery suppressed by IDN domain block; got %d sends", n)
 	}
 }
@@ -311,11 +381,13 @@ func TestHandleMailIDNSenderDomainBlocked(t *testing.T) {
 // TestSenderBlockedForIDNRoundTrips is the focused unit behind the P2-1 fix: the
 // senderTargets extraction of an IDN From matches a block stored via the normal
 // Block path for the same sender (extract-then-normalize round-trips), while a
-// different IDN sender is not matched.
+// different IDN sender is not matched. The block lookup is keyed on the full
+// User_Key (requirement 8.7).
 func TestSenderBlockedForIDNRoundTrips(t *testing.T) {
-	o, _ := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, _, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ctx := context.Background()
-	if _, err := o.BlockSender(ctx, "ou_1", "alice@例子.公司"); err != nil {
+	own := userKey(appA, "ou_1")
+	if _, err := o.BlockSender(ctx, own.AppID, own.LarkID, "alice@例子.公司"); err != nil {
 		t.Fatalf("BlockSender(IDN): %v", err)
 	}
 
@@ -323,15 +395,19 @@ func TestSenderBlockedForIDNRoundTrips(t *testing.T) {
 	if addr == "" {
 		t.Fatalf("senderTargets returned empty addr for an IDN From")
 	}
-	if !o.senderBlockedFor(ctx, "ou_1", addr, domain) {
+	if !o.senderBlockedFor(ctx, own, addr, domain) {
 		t.Fatalf("senderBlockedFor = false for a blocked IDN sender; extract/normalize did not round-trip")
 	}
 
 	// A different IDN sender address (same domain, but only the address was
 	// blocked, not the domain) must NOT be treated as blocked.
 	other, _ := senderTargets("someone.else@例子.公司")
-	if o.senderBlockedFor(ctx, "ou_1", other, "") {
+	if o.senderBlockedFor(ctx, own, other, "") {
 		t.Fatalf("senderBlockedFor = true for a non-blocked IDN sender address")
+	}
+	// The same open_id under ANOTHER App_ID has its own (empty) block list.
+	if o.senderBlockedFor(ctx, userKey(appB, "ou_1"), addr, domain) {
+		t.Fatalf("senderBlockedFor = true under another App_ID; block lists are App-scoped")
 	}
 }
 
@@ -339,7 +415,7 @@ func TestSenderBlockedForIDNRoundTrips(t *testing.T) {
 // attachment over the platform file limit goes to the card's skipped hints and
 // is not sent, while a normal attachment is sent.
 func TestHandleMailDeliveryPlanOversizeAttachment(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 
 	big := make([]byte, platformMaxFileBytes+1)
 	mail := mailWithEnvelope("s@ext.com", "a@one.example.com")
@@ -365,7 +441,7 @@ func TestHandleMailDeliveryPlanOversizeAttachment(t *testing.T) {
 // TestHandleMailSMTPStageSkippedHints covers requirement 5.5: parser-stage
 // skipped attachments (mail.Skipped) are surfaced in the card's skipped hints.
 func TestHandleMailSMTPStageSkippedHints(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 
 	mail := mailWithEnvelope("s@ext.com", "a@one.example.com")
 	mail.Skipped = []smtp.SkippedAttachment{
@@ -388,7 +464,7 @@ func TestHandleMailSMTPStageSkippedHints(t *testing.T) {
 // FormatMailCard cannot fit the card (tiny MaxCardBytes), delivery degrades to
 // SendText and no card is sent.
 func TestHandleMailCardFormatErrorFallsBackToText(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	o.cfg.Limits.MaxCardBytes = 1 // force FormatMailCard to fail
 
 	o.HandleMail(mailWithEnvelope("s@ext.com", "a@one.example.com"))
@@ -404,7 +480,7 @@ func TestHandleMailCardFormatErrorFallsBackToText(t *testing.T) {
 // TestHandleMailSendCardFailureFallsBackToText covers requirement 4.9: when
 // SendCard fails, delivery degrades to SendText.
 func TestHandleMailSendCardFailureFallsBackToText(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ms.failCard = true
 
 	o.HandleMail(mailWithEnvelope("s@ext.com", "a@one.example.com"))
@@ -420,7 +496,7 @@ func TestHandleMailSendCardFailureFallsBackToText(t *testing.T) {
 // TestHandleMailPerFileFailureContinues covers requirement 5.6: a single
 // SendFile failure is logged and the remaining files are still attempted.
 func TestHandleMailPerFileFailureContinues(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	ms.failFileNames["a.txt"] = true
 
 	mail := mailWithEnvelope("s@ext.com", "a@one.example.com")
@@ -454,7 +530,7 @@ func TestHandleMailPerFileFailureContinues(t *testing.T) {
 // the DB forces the block/lang reads to error while the in-memory domain map
 // (loaded by Init) still routes the mail.
 func TestHandleMailBlockReadErrorTolerated(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	if err := o.db.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
@@ -466,12 +542,12 @@ func TestHandleMailBlockReadErrorTolerated(t *testing.T) {
 	}
 }
 
-// TestHandleMailUsesMailCtxDerivedContext covers the ctx-derived-from-mailCtx
-// requirement: cancelling mailCtx (as the shutdown hard-close path does via
-// CancelMail) surfaces as a cancelled context inside the Sender, and delivery
-// degrades to the text fallback.
+// TestHandleMailUsesMailCtxDerivedContext covers requirement 8.12: cancelling
+// mailCtx (as the shutdown hard-close path does via CancelMail) surfaces as a
+// cancelled context inside the Sender — each group's context is derived from the
+// per-mail lifecycle context — and delivery degrades to the text fallback.
 func TestHandleMailUsesMailCtxDerivedContext(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	o.CancelMail() // cancel mailCtx before handling
 
 	o.HandleMail(mailWithEnvelope("s@ext.com", "a@one.example.com"))
@@ -488,13 +564,16 @@ func TestHandleMailUsesMailCtxDerivedContext(t *testing.T) {
 	}
 }
 
-// TestHandleMailUploadSuccessAddsViewURL covers requirement 5.3/12.2: a
-// successful HTML upload yields a browser-view link in the card without sending
-// the raw body as a file.
+// TestHandleMailUploadSuccessAddsViewURL covers requirements 8.6/11.2/11.5: a
+// successful HTML upload THROUGH THIS APP'S OWN UPLOADER yields a browser-view
+// link built from this App's own upload_url, without sending the raw body as a
+// file.
 func TestHandleMailUploadSuccessAddsViewURL(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
-	o.cfg.UploadURL = "https://view.example.com"
-	o.UploadHTMLFunc = func(_ context.Context, _ string) (string, error) { return "uuid123", nil }
+	o, ms, up := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
+	if up == nil {
+		t.Fatalf("appA must have its own Uploader registered (upload endpoint is configured)")
+	}
+	up.uuid = "uuid123"
 
 	mail := mailWithEnvelope("s@ext.com", "a@one.example.com")
 	mail.HTML = "<p>hello</p>"
@@ -507,7 +586,10 @@ func TestHandleMailUploadSuccessAddsViewURL(t *testing.T) {
 	if len(ms.cardCalls) != 1 {
 		t.Fatalf("card sends = %d, want 1", len(ms.cardCalls))
 	}
-	if !strings.Contains(ms.cardCalls[0].payload, "https://view.example.com/mail/uuid123") {
+	if up.count() != 1 {
+		t.Fatalf("this App's uploader was called %d time(s), want 1", up.count())
+	}
+	if !strings.Contains(ms.cardCalls[0].payload, uploadBaseA+"/mail/uuid123") {
 		t.Fatalf("card must contain the browser-view URL; got: %s", ms.cardCalls[0].payload)
 	}
 	if got := ms.fileNames(); len(got) != 1 || got[0] != "attached.html" {
@@ -515,15 +597,12 @@ func TestHandleMailUploadSuccessAddsViewURL(t *testing.T) {
 	}
 }
 
-// TestHandleMailUploadFailureStillDelivers covers requirement 5.4/12.3: an
-// upload failure drops only the view button; the card is still delivered and no
-// raw HTML file is sent.
+// TestHandleMailUploadFailureStillDelivers covers requirements 11.3/11.4: an
+// upload failure drops only the view button; the card is still delivered, no raw
+// HTML file is sent, and the upload is not retried.
 func TestHandleMailUploadFailureStillDelivers(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
-	o.cfg.UploadURL = "https://view.example.com"
-	o.UploadHTMLFunc = func(_ context.Context, _ string) (string, error) {
-		return "", errors.New("upload timeout")
-	}
+	o, ms, up := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
+	up.err = errors.New("upload timeout")
 
 	mail := mailWithEnvelope("s@ext.com", "a@one.example.com")
 	mail.HTML = "<p>hello</p>"
@@ -533,6 +612,9 @@ func TestHandleMailUploadFailureStillDelivers(t *testing.T) {
 	if len(ms.cardCalls) != 1 {
 		t.Fatalf("card sends = %d, want 1 (delivery proceeds without view button)", len(ms.cardCalls))
 	}
+	if up.count() != 1 {
+		t.Fatalf("uploader called %d time(s), want exactly 1 (no retry)", up.count())
+	}
 	if strings.Contains(ms.cardCalls[0].payload, "/mail/") {
 		t.Errorf("card must not contain a view URL after upload failure; got: %s", ms.cardCalls[0].payload)
 	}
@@ -541,19 +623,45 @@ func TestHandleMailUploadFailureStillDelivers(t *testing.T) {
 	}
 }
 
+// TestHandleMailNoUploaderStillDelivers covers requirements 8.6/11.3: an App with
+// no upload endpoint has a nil Uploader, so the view button is simply omitted and
+// the mail is delivered as usual.
+func TestHandleMailNoUploaderStillDelivers(t *testing.T) {
+	o, ms, up := newHandleIOForApp(t, appB, map[string]Owner{"b.example.com": userKey(appB, "ou_b1")})
+	if up != nil {
+		t.Fatalf("appB configures no upload endpoint, so it must have a nil Uploader")
+	}
+
+	mail := mailWithEnvelope("s@ext.com", "x@b.example.com")
+	mail.HTML = "<p>hello</p>"
+
+	o.HandleMail(mail)
+
+	if len(ms.cardCalls) != 1 {
+		t.Fatalf("card sends = %d, want 1", len(ms.cardCalls))
+	}
+	if strings.Contains(ms.cardCalls[0].payload, "/mail/") {
+		t.Errorf("card must carry no view URL for an App without an upload endpoint; got: %s",
+			ms.cardCalls[0].payload)
+	}
+}
+
 // TestHandleMailNilAndNoSenderSafe verifies the defensive guards: a nil mail is
-// a no-op, and HandleMail without an injected sender does not panic.
+// a no-op, and a group whose App has no registered Sender is skipped without a
+// panic and without any fallback to another App's Sender (requirement 8.8).
 func TestHandleMailNilAndNoSenderSafe(t *testing.T) {
-	o, ms := newHandleIO(t, map[string]string{"one.example.com": "ou_1"})
+	o, ms, _ := newHandleIOForApp(t, appA, map[string]Owner{"one.example.com": userKey(appA, "ou_1")})
 	o.HandleMail(nil) // must not panic
-	if n := len(ms.cardCalls) + len(ms.textCalls); n != 0 {
+	if n := ms.sendCount(); n != 0 {
 		t.Fatalf("nil mail must not send anything; got %d", n)
 	}
 
-	// No sender injected: must not panic.
+	// Nothing registered at all: the group is skipped, no panic.
 	database, cfg := newTestDB(t)
-	o2 := New(cfg, database)
-	o2.SetContexts(context.Background())
+	if err := database.InsertDomain(context.Background(), "one.example.com", appA, "ou_1"); err != nil {
+		t.Fatalf("InsertDomain: %v", err)
+	}
+	o2 := newIOOn(t, cfg, database)
 	if err := o2.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

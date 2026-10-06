@@ -73,14 +73,44 @@ func TestLoadDefaultsAndNormalization(t *testing.T) {
 	if cfg.Limits.MaxMessageBytes != 25<<20 || cfg.Limits.MaxAttachmentBytes != 20<<20 {
 		t.Errorf("byte limits = %d/%d, want %d/%d", cfg.Limits.MaxMessageBytes, cfg.Limits.MaxAttachmentBytes, 25<<20, 20<<20)
 	}
+	// Everything per-App is asserted through the App snapshot, which is the only
+	// place per-App values live: a legacy single-App file synthesizes exactly one
+	// App, so Apps()[0] is that App and App(DefaultAppID) finds it.
+	apps := cfg.Apps()
+	if len(apps) != 1 {
+		t.Fatalf("Apps() len = %d, want 1 (legacy single-App synthesis)", len(apps))
+	}
+	app := apps[0]
+	if app.ID != DefaultAppID {
+		t.Errorf("Apps()[0].ID = %q, want %q", app.ID, DefaultAppID)
+	}
+	if byID, ok := cfg.App(DefaultAppID); !ok || byID != app {
+		t.Errorf("App(%q) = (%v,%v), want the same snapshot as Apps()[0]", DefaultAppID, byID, ok)
+	}
+	if app.Platform != PlatformFeishu {
+		t.Errorf("Apps()[0].Platform = %q, want %q", app.Platform, PlatformFeishu)
+	}
+	if app.LarkAppID != "cli_x" || app.AppSecret.IsZero() {
+		t.Errorf("Apps()[0] credentials = app_id %q, secret set %t; want %q and a non-empty secret",
+			app.LarkAppID, !app.AppSecret.IsZero(), "cli_x")
+	}
+	if app.AdminOpenID != "ou_abc123" {
+		t.Errorf("Apps()[0].AdminOpenID = %q, want %q", app.AdminOpenID, "ou_abc123")
+	}
 	// Both domains are normalized (lowercased, trailing dot stripped) and stay
 	// distinct: mail_domain is the MX host, default_mail_domain the allocation
 	// parent.
-	if cfg.MailDomain != "mx.example.com" {
-		t.Errorf("MailDomain = %q, want %q", cfg.MailDomain, "mx.example.com")
+	if app.MailDomain != "mx.example.com" {
+		t.Errorf("Apps()[0].MailDomain = %q, want %q", app.MailDomain, "mx.example.com")
 	}
-	if cfg.DefaultMailDomain != "example.com" {
-		t.Errorf("DefaultMailDomain = %q, want %q", cfg.DefaultMailDomain, "example.com")
+	if app.DefaultMailDomain != "example.com" {
+		t.Errorf("Apps()[0].DefaultMailDomain = %q, want %q", app.DefaultMailDomain, "example.com")
+	}
+	// Global_Config's mail_domain is the SMTP greeting host, normalized the same
+	// way and attributed to Global_Config (empty source).
+	if cfg.GreetDomain != "mx.example.com" || cfg.GreetDomainSource != "" {
+		t.Errorf("GreetDomain = %q (source %q), want %q from Global_Config (empty source)",
+			cfg.GreetDomain, cfg.GreetDomainSource, "mx.example.com")
 	}
 }
 
@@ -96,11 +126,13 @@ func TestDefaultMailDomainFallsBackToMailDomain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.MailDomain != "mx.example.com" {
-		t.Errorf("MailDomain = %q, want %q", cfg.MailDomain, "mx.example.com")
+	app := cfg.Apps()[0]
+	if app.MailDomain != "mx.example.com" {
+		t.Errorf("Apps()[0].MailDomain = %q, want %q", app.MailDomain, "mx.example.com")
 	}
-	if cfg.DefaultMailDomain != cfg.MailDomain {
-		t.Errorf("DefaultMailDomain = %q, want fallback to MailDomain %q", cfg.DefaultMailDomain, cfg.MailDomain)
+	if app.DefaultMailDomain != app.MailDomain {
+		t.Errorf("Apps()[0].DefaultMailDomain = %q, want fallback to MailDomain %q",
+			app.DefaultMailDomain, app.MailDomain)
 	}
 }
 
@@ -133,19 +165,22 @@ func TestExplicitZeroFallsBackToDefault(t *testing.T) {
 	}
 }
 
+// TestEndpoints asserts the platform -> endpoint mapping on the App snapshot,
+// which is where it now lives: a single deployment can serve feishu and lark
+// Apps at once, so the endpoint is a per-App value.
 func TestEndpoints(t *testing.T) {
-	feishu := &Config{Platform: PlatformFeishu}
+	feishu := App{Platform: PlatformFeishu}
 	if got := feishu.APIBaseURL(); got != "https://open.feishu.cn" {
 		t.Errorf("feishu APIBaseURL = %q", got)
 	}
 	if got := feishu.WSDomain(); got != "https://open.feishu.cn" {
 		t.Errorf("feishu WSDomain = %q", got)
 	}
-	larkCfg := &Config{Platform: PlatformLark}
-	if got := larkCfg.APIBaseURL(); got != "https://open.larksuite.com" {
+	larkApp := App{Platform: PlatformLark}
+	if got := larkApp.APIBaseURL(); got != "https://open.larksuite.com" {
 		t.Errorf("lark APIBaseURL = %q", got)
 	}
-	if got := larkCfg.WSDomain(); got != "https://open.larksuite.com" {
+	if got := larkApp.WSDomain(); got != "https://open.larksuite.com" {
 		t.Errorf("lark WSDomain = %q", got)
 	}
 }

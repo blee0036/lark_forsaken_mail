@@ -1,5 +1,4 @@
 {
-  "platform": "feishu",
   "default_lang": "zh",
   "data_dir": "",
   "mailin": {
@@ -7,7 +6,6 @@
     "port": 25
   },
   "mail_domain": "mx.example.com",
-  "default_mail_domain": "example.com",
   "max_message_bytes": 26214400,
   "max_attachment_bytes": 20971520,
   "max_attachments": 20,
@@ -15,11 +13,34 @@
   "smtp_read_timeout_seconds": 60,
   "smtp_write_timeout_seconds": 60,
   "max_recipients": 100,
-  "app_id": "cli_your_app_id_here",
-  "app_secret": "your_app_secret_here",
-  "verification_token": "your_verification_token_here",
-  "encrypt_key": "your_encrypt_key_here",
-  "admin_open_id": "ou_your_admin_open_id_here",
-  "upload_url": "",
-  "upload_token": ""
+  "apps": [
+    {
+      "id": "default",
+      "name": "Feishu 主应用",
+      "platform": "feishu",
+      "mail_domain": "mx.example.com",
+      "default_mail_domain": "example.com",
+      "app_id": "cli_feishu_app_id_here",
+      "app_secret": "feishu_app_secret_here",
+      "verification_token": "feishu_verification_token_here",
+      "encrypt_key": "feishu_encrypt_key_here",
+      "admin_open_id": "ou_feishu_admin_open_id_here",
+      "upload_url": "",
+      "upload_token": ""
+    },
+    {
+      "id": "lark-global",
+      "name": "Lark 国际版",
+      "platform": "lark",
+      "mail_domain": "mx-intl.example.com",
+      "default_mail_domain": "intl.example.com",
+      "app_id": "cli_lark_app_id_here",
+      "app_secret": "lark_app_secret_here",
+      "verification_token": "lark_verification_token_here",
+      "encrypt_key": "lark_encrypt_key_here",
+      "admin_open_id": "ou_lark_admin_open_id_here",
+      "upload_url": "",
+      "upload_token": ""
+    }
+  ]
 }

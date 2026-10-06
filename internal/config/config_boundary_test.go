@@ -238,12 +238,20 @@ func TestLoadUploadPairing(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Load(writeConfig(t, baseConfigWith(t, tc.extra)))
+			cfg, err := Load(writeConfig(t, baseConfigWith(t, tc.extra)))
 			if tc.wantErr && err == nil {
 				t.Errorf("upload pairing %q: want error, got nil", tc.name)
 			}
 			if !tc.wantErr && err != nil {
-				t.Errorf("upload pairing %q: want nil error, got %v", tc.name, err)
+				t.Fatalf("upload pairing %q: want nil error, got %v", tc.name, err)
+			}
+			// The accepted pair lands on the App snapshot, which is what the
+			// upload client reads.
+			if tc.name == "both set" {
+				if app := cfg.Apps()[0]; app.UploadURL != "https://x" || app.UploadToken.Reveal() != "t" || !app.HasUpload() {
+					t.Errorf("Apps()[0] upload = %q/%q (HasUpload %t), want https://x/t and true",
+						app.UploadURL, app.UploadToken.Reveal(), app.HasUpload())
+				}
 			}
 		})
 	}
@@ -261,12 +269,21 @@ func TestLoadCredentialAndAdminValidation(t *testing.T) {
 	if _, err := Load(writeConfig(t, emptySecret)); err == nil {
 		t.Error("empty app_secret: want error, got nil")
 	}
-	// Empty admin_open_id is allowed.
-	if _, err := Load(writeConfig(t, baseConfigWith(t, ""))); err != nil {
-		t.Errorf("empty admin_open_id should be allowed: %v", err)
+	// Empty admin_open_id is allowed; the App simply has no broadcast admin.
+	cfg, err := Load(writeConfig(t, baseConfigWith(t, "")))
+	if err != nil {
+		t.Fatalf("empty admin_open_id should be allowed: %v", err)
 	}
-	// A well-formed ou_ admin id is accepted.
-	if _, err := Load(writeConfig(t, baseConfigWith(t, `,"admin_open_id":"ou_1234567890"`))); err != nil {
-		t.Errorf("valid admin_open_id rejected: %v", err)
+	if app := cfg.Apps()[0]; app.AdminOpenID != "" || app.HasAdmin() {
+		t.Errorf("Apps()[0] admin = %q (HasAdmin %t), want unset", app.AdminOpenID, app.HasAdmin())
+	}
+	// A well-formed ou_ admin id is accepted and lands on the App snapshot.
+	cfg, err = Load(writeConfig(t, baseConfigWith(t, `,"admin_open_id":"ou_1234567890"`)))
+	if err != nil {
+		t.Fatalf("valid admin_open_id rejected: %v", err)
+	}
+	if app := cfg.Apps()[0]; app.AdminOpenID != "ou_1234567890" || !app.HasAdmin() {
+		t.Errorf("Apps()[0] admin = %q (HasAdmin %t), want %q and true",
+			app.AdminOpenID, app.HasAdmin(), "ou_1234567890")
 	}
 }

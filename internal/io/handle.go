@@ -4,9 +4,11 @@ import (
 	"context"
 	"log"
 	"net/mail"
+	"sort"
 	"strings"
 	"time"
 
+	"lark-forsaken-mail/internal/config"
 	"lark-forsaken-mail/internal/normalize"
 	"lark-forsaken-mail/internal/smtp"
 )
@@ -23,13 +25,27 @@ import (
 // value; if a future SDK revision publishes a more precise figure, adjust here.
 const platformMaxFileBytes int64 = 30 << 20
 
-// perMailDeliveryTimeout bounds the whole delivery of a single mail (optional
-// HTML upload + card/text send + every file send). Every send derives its
-// context from mailCtx with this timeout, so the shutdown path's CancelMail
-// (which cancels mailCtx) also interrupts in-flight delivery, and a stuck
-// platform call cannot pin a delivery goroutine indefinitely. Delivery is
-// best-effort, so a generous value accommodates several large file uploads.
-const perMailDeliveryTimeout = 2 * time.Minute
+// perUserDeliveryTimeout bounds the delivery of one mail to ONE (App_ID,
+// open_id) group — its optional HTML upload plus the card/text send and every
+// file send. It is deliberately a PER-GROUP budget, not a per-mail one: each
+// group derives its own context.WithTimeout from the deadline-less per-mail
+// lifecycle context, so the time one group spends (or burns on a timeout) never
+// shortens another group's budget (requirement 8.12). A stuck platform call can
+// therefore pin at most the group it belongs to. Delivery is best-effort, so a
+// generous value accommodates several large file uploads.
+//
+// Because the only deadline lives at this innermost layer, the upper bound on a
+// whole mail is max_recipients × perUserDeliveryTimeout rather than a single
+// wall-clock ceiling (design 6.3 "总时长上界").
+//
+// It is a var rather than a const for ONE reason: the per-group isolation claim
+// can only be tested by actually burning a group's whole budget, which at two
+// minutes would make a 100-sample property run take hours. A property test in
+// this package shrinks it to a few milliseconds and restores it afterwards
+// (delivery_deadline_test.go). Production NEVER assigns to it — the value below
+// is the only one a running bot ever sees — and a test that does must not run in
+// parallel with anything that delivers mail.
+var perUserDeliveryTimeout = 2 * time.Minute
 
 // textPreviewRunes caps the body preview included in the plain-text fallback
 // message (requirement 4.9). It is generous relative to the card preview since
@@ -37,15 +53,22 @@ const perMailDeliveryTimeout = 2 * time.Minute
 // cannot produce an unwieldy text message.
 const textPreviewRunes = 2000
 
-// ownerGroup is the set of matched recipient addresses that route to a single
-// owner (open_id). Grouping by owner is what lets HandleMail deliver at most
-// once per user even when several envelope recipients belong to the same person
-// (requirement 1.4).
-type ownerGroup struct {
-	larkID string
+// userGroup is the set of matched recipient addresses that route to a single
+// User_Key. The grouping key is the PAIR (App_ID, open_id) — never open_id alone
+// (requirement 4.9) — which is what keeps the same open_id under two App_IDs two
+// distinct delivery targets, and what lets HandleMail deliver at most once per
+// User_Key even when several envelope recipients belong to the same person
+// (requirement 8.2).
+type userGroup struct {
+	// owner is the User_Key every address in this group routes to.
+	owner Owner
 	// addrs are the normalized, de-duplicated hit recipient addresses in
 	// first-seen envelope order.
 	addrs []string
+	// firstHit is the envelope index at which this group was first hit. It orders
+	// the groups of one App_ID among themselves (requirement 8.2) and is never
+	// compared across App_IDs.
+	firstHit int
 }
 
 // deliveryPlan is the result of the pre-card platform precheck (requirement
@@ -61,145 +84,238 @@ type deliveryPlan struct {
 	skippedHints []string
 }
 
-// HandleMail routes and delivers a parsed inbound message (requirements 1.3,
-// 1.4, 4.1, 4.9, 5.x, 6.x, 12.x). It is the concrete smtp.MailHandler wired in
-// task 15 (smtp.Serve(io.HandleMail)).
+// HandleMail routes and delivers a parsed inbound message (requirements 8.1,
+// 8.2, 8.3, 8.4, 8.5, 8.10, 4.1, 4.9, 5.x, 6.x, 12.x). It is the concrete
+// smtp.MailHandler wired at startup (smtp.Serve(core.HandleMail)).
 //
 // Flow:
-//  1. Route by ENVELOPE RCPT TO — never MIME To (requirement 1.3). Each
-//     recipient's domain is resolved against the in-memory domain->owner map;
-//     unmatched recipients are silently skipped (requirement 4.1). Recipients
-//     are grouped by owner so a user hit by several addresses is delivered to
-//     at most once (requirement 1.4).
-//  2. Per owner, apply the MIME From sender/domain block (requirement 6.2): if
-//     the sender address or its domain is blocked, the whole delivery for that
-//     user is skipped. Then filter the hit addresses against the receiver block
-//     list (requirement 6.1); if every address is blocked the user is skipped,
-//     otherwise delivery proceeds to the remaining addresses.
-//  3. deliverToUser builds the delivery plan, optionally uploads the HTML, and
-//     sends the card (degrading to text on failure) followed by each sendable
-//     file (best-effort).
+//  1. Route by ENVELOPE RCPT TO — never MIME To / Cc / Bcc (requirement 8.1).
+//     Each recipient's domain is resolved against the in-memory domain -> Owner
+//     map; recipients that cannot be normalized, carry no domain part, or whose
+//     domain is unmapped are skipped SILENTLY (requirement 8.4). Recipients are
+//     grouped by User_Key so a user hit by several addresses is delivered to at
+//     most once (requirement 8.2).
+//  2. Per group, resolve the owning App's runtime (resolveApp): an App_ID absent
+//     from the configuration is an Orphan_App_ID and yields one warning per
+//     address (requirement 8.5); a configured App_ID with no registered Sender
+//     yields one error (requirement 8.8). Neither ever falls back to another
+//     App's Sender.
+//  3. Apply the MIME From sender/domain block (requirement 6.2) and the receiver
+//     block filter (requirement 6.1), both keyed on the full User_Key.
+//  4. deliverToUser builds the delivery plan, optionally uploads the HTML with
+//     THIS App's uploader, and sends the card (degrading to text on failure)
+//     followed by each sendable file (best-effort).
 //
 // Delivery is best-effort: failures are logged, never returned, and never abort
-// the remaining recipients or files. All platform sends use a context derived
-// from mailCtx with perMailDeliveryTimeout, so shutdown (CancelMail) interrupts
-// in-flight work.
+// the remaining groups or files (requirement 8.11).
+//
+// Deadlines are two-layered (requirement 8.12): the per-mail lifecycle context
+// derived here carries NO deadline and only propagates cancellation, while EACH
+// (App_ID, open_id) group derives its own context.WithTimeout of
+// perUserDeliveryTimeout. One group's timeout can therefore never starve another
+// group, yet cancelling mailCtx during shutdown still cascades through the
+// lifecycle context into every group still in flight.
 func (o *IO) HandleMail(mail *smtp.ParsedMail) {
 	if mail == nil {
 		return
 	}
-	if o.sender == nil {
-		// Defensive: the sender is injected before serving begins (task 15), so
-		// this should never happen; dropping the mail is safer than a panic.
-		log.Printf("io: HandleMail called before a sender was injected; dropping mail")
-		return
-	}
 
-	// Per-mail context derived from mailCtx (design context tree). Fall back to
-	// Background only if SetContexts was never called (defensive; production
-	// always calls it during startup).
+	// Per-mail LIFECYCLE context derived from mailCtx (design context tree). It
+	// carries NO deadline — its only job is cancellation propagation, so that the
+	// shutdown path's CancelMail (which cancels mailCtx) still cascades to every
+	// group context derived below, including groups not yet started (requirement
+	// 8.12, last sentence). Fall back to Background only if SetContexts was never
+	// called (defensive; production always calls it during startup).
 	base := o.mailCtx
 	if base == nil {
 		base = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(base, perMailDeliveryTimeout)
-	defer cancel()
+	mailLifecycleCtx, cancelMailLifecycle := context.WithCancel(base)
+	defer cancelMailLifecycle()
 
-	// (1) Envelope routing + grouping by owner (requirement 1.3/1.4/4.1).
-	groups := o.groupByOwner(mail.Envelope.Rcpts)
+	// (1) Envelope routing + grouping by User_Key (requirements 8.1, 8.2, 8.4).
+	groups := o.groupByUserKey(mail.Envelope.Rcpts)
 	if len(groups) == 0 {
-		return // no matching recipient — silently skip (requirement 4.1)
+		// No recipient resolved to an (App_ID, open_id): deliver nothing, produce
+		// no user-visible receipt, and end this mail (requirement 8.10).
+		return
 	}
 
 	// The MIME From sender/domain is identical for every recipient, so derive it
-	// once; the block SETS it is compared against are per-owner.
+	// once per mail; the block SETS it is compared against are per-User_Key.
 	senderAddr, senderDomain := senderTargets(mail.From)
 
 	for _, g := range groups {
-		// (2a) MIME From sender/domain block → skip the whole user (req 6.2).
-		if o.senderBlockedFor(ctx, g.larkID, senderAddr, senderDomain) {
+		// (2) Resolve THIS group's App runtime BEFORE deriving any context. Both
+		// failure modes log at their own level inside resolveApp and skip only
+		// this group (requirements 8.5, 8.8); ordering the check first means an
+		// unroutable group creates no timer and consumes no group budget at all.
+		rt, ok := o.resolveApp(g)
+		if !ok {
 			continue
 		}
-		// (2b) Per-recipient receiver-block filter (requirement 6.1).
-		kept := filterBlocked(g.addrs, o.blockedReceivers(ctx, g.larkID))
-		if len(kept) == 0 {
-			continue // every hit address blocked → skip user
-		}
-		// (3) Deliver once to the remaining addresses.
-		o.deliverToUser(ctx, g.larkID, kept, mail)
+		// (3) + (4) run under this group's OWN bounded context: every group gets
+		// the same, full perUserDeliveryTimeout budget, independent of what the
+		// preceding groups spent (requirement 8.12). The closure exists so cancel
+		// releases the timer as soon as THIS group finishes, instead of stacking
+		// one deferred cancel per group until HandleMail returns.
+		func() {
+			ctx, cancel := context.WithTimeout(mailLifecycleCtx, perUserDeliveryTimeout)
+			defer cancel()
+
+			// (3a) MIME From sender/domain block → skip whole User_Key (req 6.2).
+			if o.senderBlockedFor(ctx, g.owner, senderAddr, senderDomain) {
+				return
+			}
+			// (3b) Per-recipient receiver-block filter (requirement 6.1).
+			kept := filterBlocked(g.addrs, o.blockedReceivers(ctx, g.owner))
+			if len(kept) == 0 {
+				return // every hit address blocked → skip User_Key
+			}
+			// (4) Deliver once, through this App's own runtime.
+			o.deliverToUser(ctx, rt, g.owner, kept, mail)
+		}()
 	}
 }
 
-// groupByOwner resolves each envelope recipient to its owner via the in-memory
-// domain map and groups the (normalized) hit addresses by owner, preserving
-// first-seen order and de-duplicating addresses. Recipients that cannot be
-// normalized, have no domain, or whose domain is unmapped are skipped
-// (requirement 4.1). Routing is driven exclusively by the envelope RCPT TO list
-// — the MIME To header is never consulted (requirement 1.3).
-func (o *IO) groupByOwner(rcpts []string) []ownerGroup {
-	var order []ownerGroup
-	pos := make(map[string]int)                  // owner -> index in order
-	seen := make(map[string]map[string]struct{}) // owner -> set of addrs added
+// groupByUserKey resolves each envelope recipient to its owning User_Key via the
+// in-memory domain map and groups the (normalized) hit addresses by Owner.
+// Routing is driven exclusively by the envelope RCPT TO list — the MIME To / Cc /
+// Bcc headers are never consulted (requirement 8.1).
+//
+// Ordering (requirement 8.2): addresses inside a group keep their first-seen
+// envelope order and are de-duplicated; groups are ordered by App_ID in ascending
+// byte order, and within one App_ID by first hit. Sorting on the App_ID first is
+// what makes the delivery order of a multi-App mail deterministic and independent
+// of how the sender happened to order RCPT TO.
+//
+// Recipients that cannot be normalized, have no domain part, or whose domain is
+// absent from the routing map are skipped SILENTLY: no user-visible receipt and
+// no warning- or error-level log line (requirements 8.4, 13.3). The map carries
+// every binding, including rows owned by an Orphan_App_ID (requirement 4.9), so
+// an orphaned domain forms a group here and is reported by resolveApp rather than
+// being mistaken for an unbound domain.
+func (o *IO) groupByUserKey(rcpts []string) []userGroup {
+	var groups []userGroup
+	pos := make(map[Owner]int)                  // owner -> index in groups
+	seen := make(map[Owner]map[string]struct{}) // owner -> set of addrs added
 
-	for _, rcpt := range rcpts {
+	for i, rcpt := range rcpts {
 		addr, err := normalize.Email(rcpt)
 		if err != nil {
-			continue // unparseable recipient — cannot route
+			continue // unparseable recipient — cannot route (requirement 8.4)
 		}
 		domain := domainOf(addr)
 		if domain == "" {
-			continue
+			continue // no domain part (requirement 8.4)
 		}
 		owner, ok := o.lookupDomainOwner(domain)
 		if !ok {
-			continue // domain not bound to anyone — silently skip (req 4.1)
+			continue // domain not bound to anyone — silent skip (requirement 8.4)
 		}
-		i, exists := pos[owner]
+		idx, exists := pos[owner]
 		if !exists {
-			i = len(order)
-			pos[owner] = i
-			order = append(order, ownerGroup{larkID: owner})
+			idx = len(groups)
+			pos[owner] = idx
+			groups = append(groups, userGroup{owner: owner, firstHit: i})
 			seen[owner] = make(map[string]struct{})
 		}
 		if _, dup := seen[owner][addr]; dup {
 			continue // same address twice in the envelope — show once
 		}
 		seen[owner][addr] = struct{}{}
-		order[i].addrs = append(order[i].addrs, addr)
+		groups[idx].addrs = append(groups[idx].addrs, addr)
 	}
-	return order
+
+	// Groups: App_ID ascending (byte order, no folding — requirement 4.14), then
+	// first hit within one App_ID. firstHit values are distinct per group, so the
+	// order is total; SliceStable costs nothing extra at these sizes and keeps the
+	// comparison intent obvious.
+	sort.SliceStable(groups, func(a, b int) bool {
+		if groups[a].owner.AppID != groups[b].owner.AppID {
+			return groups[a].owner.AppID < groups[b].owner.AppID
+		}
+		return groups[a].firstHit < groups[b].firstHit
+	})
+	return groups
 }
 
-// lookupDomainOwner returns the owner open_id bound to domain, reading the
-// in-memory routing map under the read lock (requirement 11.8). The map is
-// populated at startup by Init and mutated by the domain operations (task 10.3).
-func (o *IO) lookupDomainOwner(domain string) (string, bool) {
+// lookupDomainOwner returns the User_Key (App_ID, open_id) bound to domain,
+// reading the in-memory routing map under the read lock (requirement 11.8). The
+// map is populated at startup by Init from EVERY domain_user row — orphaned rows
+// included (requirement 4.9) — and mutated by the domain operations
+// (domain_ops.go) under domainWriteMu.
+func (o *IO) lookupDomainOwner(domain string) (Owner, bool) {
 	o.domainMu.RLock()
 	defer o.domainMu.RUnlock()
-	owner, ok := o.domainUser[domain]
-	return owner, ok
+	own, ok := o.domainUser[domain]
+	return own, ok
 }
 
-// deliverToUser performs the single delivery for one owner and its kept (matched,
-// un-blocked) recipient addresses: it builds the delivery plan, optionally
-// uploads the HTML for a browser-view link, sends the interactive card
-// (degrading to plain text if the card cannot be built or sent), then sends
-// every sendable file. Per-file failures are logged and do not abort the rest
-// (requirement 5.6). All sends use the supplied per-mail context.
-func (o *IO) deliverToUser(ctx context.Context, larkID string, hitReceivers []string, mail *smtp.ParsedMail) {
-	lang := o.userLang(ctx, larkID)
+// resolveApp returns the runtime of the App that owns g, or false when this group
+// must be skipped. It distinguishes the two skip categories that requirement 8.5
+// and requirements 8.8 / 13.5 deliberately report at DIFFERENT levels:
+//
+//   - Orphan_App_ID (the App_ID is not in the current configuration at all):
+//     WARNING, one line per hit address, naming the App_ID, the domain and the
+//     reason (requirements 8.5, 13.4). This is an expected operational state —
+//     an App was removed from the configuration while its bindings remain.
+//   - Configured but absent from the App_Registry, or registered without a
+//     Sender: ERROR (requirements 8.8, 13.5). This is a broken startup
+//     invariant, since registration completes before the SMTP listener accepts
+//     anything (requirement 9.5).
+//
+// The judge for "orphan" is the CONFIGURATION set, not the registry: that is what
+// keeps a registry gap from being silently downgraded to an orphan warning. In
+// neither case is another App's Sender ever substituted.
+func (o *IO) resolveApp(g userGroup) (*AppRuntime, bool) {
+	if _, configured := o.cfg.App(g.owner.AppID); !configured {
+		for _, addr := range g.addrs {
+			log.Printf("io: WARNING %s open_id=%s domain=%s reason=app_not_configured skipping delivery for this recipient",
+				o.cfg.LogTag(g.owner.AppID), g.owner.LarkID, domainOf(addr))
+		}
+		return nil, false
+	}
+	rt, ok := o.registry.Get(g.owner.AppID)
+	if !ok || rt.Sender == nil {
+		log.Printf("io: ERROR %s open_id=%s domains=%s reason=no_sender_registered skipping delivery for this app",
+			o.cfg.LogTag(g.owner.AppID), g.owner.LarkID, domainsOf(g.addrs))
+		return nil, false
+	}
+	return rt, true
+}
+
+// deliverToUser performs the single delivery for one User_Key and its kept
+// (matched, un-blocked) recipient addresses: it builds the delivery plan,
+// optionally uploads the HTML for a browser-view link, sends the interactive card
+// (degrading to plain text if the card cannot be built or sent), then sends every
+// sendable file. Per-file failures are logged and do not abort the rest
+// (requirement 5.6).
+//
+// EVERY external dependency comes from rt — this App's own Sender, its own
+// Uploader and its own upload_url (requirements 8.3, 8.6, 11.2) — and every
+// user-scoped read is keyed on own (requirement 8.7), so no part of one App's
+// delivery can be served by another App's credentials or data.
+func (o *IO) deliverToUser(ctx context.Context, rt *AppRuntime, own Owner, hitReceivers []string, mail *smtp.ParsedMail) {
+	// Every delivery log line carries app=<App_ID> (via LogTag), the target
+	// open_id and the hit receiving domains (requirements 8.9, 14.1, 14.7).
+	domains := domainsOf(hitReceivers)
+	lang := o.userLang(ctx, own)
 	plan := buildDeliveryPlan(mail, lang)
 
-	// Optional HTML upload for the "view in browser" button (requirement
-	// 5.3/5.4/12.x). On failure/timeout/unconfigured, viewURL stays empty and
-	// delivery proceeds without the button.
+	// Optional HTML upload for the "view in browser" button (requirements 8.6,
+	// 11.2, 11.3). A nil Uploader means this App configured no upload endpoint:
+	// the button is omitted and the body plus attachments are delivered as usual.
+	// On failure/timeout, viewURL stays empty, the failure is logged once and the
+	// upload is NOT retried (requirement 11.4).
 	viewURL := ""
-	if o.UploadHTMLFunc != nil && strings.TrimSpace(mail.HTML) != "" {
-		uuid, err := o.UploadHTMLFunc(ctx, mail.HTML)
+	if rt.Uploader != nil && strings.TrimSpace(mail.HTML) != "" {
+		uuid, err := rt.Uploader.UploadHTML(ctx, mail.HTML)
 		if err != nil {
-			log.Printf("io: upload HTML for %s failed, delivering without view button: %v", larkID, err)
+			log.Printf("io: WARNING %s open_id=%s domains=%s upload html failed, delivering without view button (not retried): %v",
+				rt.App.LogTag(), own.LarkID, domains, err)
 		} else if strings.TrimSpace(uuid) != "" {
-			viewURL = o.viewURL(uuid)
+			viewURL = viewURLFor(rt.App, uuid)
 		}
 	}
 
@@ -207,39 +323,50 @@ func (o *IO) deliverToUser(ctx context.Context, larkID string, hitReceivers []st
 	// (too large after degradation) or the card send fails (requirement 4.9).
 	cardJSON, err := FormatMailCard(mail, hitReceivers, plan.skippedHints, lang, viewURL, o.cfg.Limits.MaxCardBytes)
 	if err != nil {
-		log.Printf("io: format card for %s failed, degrading to text: %v", larkID, err)
-		o.sendTextFallback(ctx, larkID, mail, hitReceivers, plan.skippedHints, lang, viewURL)
-	} else if serr := o.sender.SendCard(ctx, larkID, cardJSON); serr != nil {
-		log.Printf("io: send card to %s failed, degrading to text: %v", larkID, serr)
-		o.sendTextFallback(ctx, larkID, mail, hitReceivers, plan.skippedHints, lang, viewURL)
+		log.Printf("io: ERROR %s open_id=%s domains=%s format card failed, degrading to text: %v",
+			rt.App.LogTag(), own.LarkID, domains, err)
+		o.sendTextFallback(ctx, rt, own, mail, hitReceivers, plan.skippedHints, lang, viewURL)
+	} else if serr := rt.Sender.SendCard(ctx, own.LarkID, cardJSON); serr != nil {
+		log.Printf("io: ERROR %s open_id=%s domains=%s send card failed, degrading to text: %v",
+			rt.App.LogTag(), own.LarkID, domains, serr)
+		o.sendTextFallback(ctx, rt, own, mail, hitReceivers, plan.skippedHints, lang, viewURL)
 	}
 
 	// Send attachments. A single failure logs and continues; it must not abort
-	// the whole mail (requirement 5.6).
+	// the whole mail (requirements 5.6, 8.11).
 	for _, att := range plan.attachments {
-		if serr := o.sender.SendFile(ctx, larkID, att.Filename, att.Content); serr != nil {
-			log.Printf("io: send attachment %q to %s failed (continuing): %v", att.Filename, larkID, serr)
+		if serr := rt.Sender.SendFile(ctx, own.LarkID, att.Filename, att.Content); serr != nil {
+			// The file name is the external sender's text, and the Sender's error
+			// may repeat it (LarkSender's "upload file %q"), so both sit in
+			// %q-delimited fields: nothing in them can end a field early or forge
+			// another one, a second `app` key included (Finding F-151).
+			log.Printf("io: ERROR %s open_id=%s domains=%s send attachment failed (continuing) filename=%q err=%q",
+				rt.App.LogTag(), own.LarkID, domains, att.Filename, serr.Error())
 		}
 	}
 }
 
-// sendTextFallback delivers a plain-text summary when the card path fails
-// (requirement 4.9). A failure here is logged only — delivery is best-effort.
-func (o *IO) sendTextFallback(ctx context.Context, larkID string, mail *smtp.ParsedMail, hitReceivers, skipped []string, lang, viewURL string) {
+// sendTextFallback delivers a plain-text summary through this App's Sender when
+// the card path fails (requirement 4.9). A failure here is logged only —
+// delivery is best-effort (requirement 8.11).
+func (o *IO) sendTextFallback(ctx context.Context, rt *AppRuntime, own Owner, mail *smtp.ParsedMail, hitReceivers, skipped []string, lang, viewURL string) {
 	text := formatMailText(mail, hitReceivers, skipped, lang, viewURL)
-	if err := o.sender.SendText(ctx, larkID, text); err != nil {
-		log.Printf("io: text fallback to %s failed: %v", larkID, err)
+	if err := rt.Sender.SendText(ctx, own.LarkID, text); err != nil {
+		log.Printf("io: ERROR %s open_id=%s domains=%s text fallback failed: %v",
+			rt.App.LogTag(), own.LarkID, domainsOf(hitReceivers), err)
 	}
 }
 
-// userLang resolves the card language for a user: a DB-stored preference wins,
-// otherwise the configured default is used (requirement 9.2). A DB read error is
-// tolerated as "no preference" with a log (best-effort). The full event-locale
-// auto-detection is task 14; there is no event here, so this is DB-or-default.
-func (o *IO) userLang(ctx context.Context, larkID string) string {
-	lang, _, found, err := o.db.GetUserLang(ctx, larkID)
+// userLang resolves the card language for a User_Key: a stored preference of THIS
+// (App_ID, open_id) wins, otherwise Global_Config's default_lang is used and
+// nothing is written (requirements 8.7, 12.4, 12.5). The same open_id under
+// another App_ID is never consulted. A DB read error is tolerated as "no
+// preference" with a log (best-effort).
+func (o *IO) userLang(ctx context.Context, own Owner) string {
+	lang, _, found, err := o.db.GetUserLang(ctx, own.AppID, own.LarkID)
 	if err != nil {
-		log.Printf("io: get user lang for %s failed, using default %q: %v", larkID, o.cfg.DefaultLang, err)
+		log.Printf("io: WARNING %s open_id=%s get user lang failed, using default %q: %v",
+			o.cfg.LogTag(own.AppID), own.LarkID, o.cfg.DefaultLang, err)
 		return o.cfg.DefaultLang
 	}
 	if found {
@@ -248,73 +375,75 @@ func (o *IO) userLang(ctx context.Context, larkID string) string {
 	return o.cfg.DefaultLang
 }
 
-// viewURL composes the browser-view link <upload base>/mail/<uuid>. It returns
-// "" when no upload base is configured, in which case FormatMailCard's URL
-// validation drops the button anyway.
-func (o *IO) viewURL(uuid string) string {
-	base := strings.TrimRight(strings.TrimSpace(o.cfg.UploadURL), "/")
+// viewURLFor composes the browser-view link <this App's upload_url>/mail/<uuid>,
+// ignoring trailing slashes on the base (requirements 11.5, 11.7). The base is
+// read from the delivering App's own configuration snapshot and from nowhere else
+// (requirement 8.6). It returns "" when that App configured no upload_url, in
+// which case FormatMailCard's URL validation drops the button anyway.
+func viewURLFor(app config.App, uuid string) string {
+	base := strings.TrimRight(strings.TrimSpace(app.UploadURL), "/")
 	if base == "" {
 		return ""
 	}
 	return base + "/mail/" + strings.TrimSpace(uuid)
 }
 
-// --- block-list read helpers (requirement 6.1/6.2/6.7) ---
+// --- block-list read helpers (requirements 6.1, 6.2, 6.7, 8.7, 12.1) ---
 //
 // These small helpers isolate the block-list reads behind a stable
-// (map[string]struct{}) signature so HandleMail is unchanged. They consult the
-// shared, invalidatable LRU cache first (via loadBlockList, task 10.3) and load
-// from the DB on a miss. Per requirement 6.7, a DB read failure is tolerated as
-// an EMPTY set plus a log: a broken block query must never fail the whole
-// delivery (an empty set means "nothing blocked", i.e., deliver). This is the
-// deliberate contrast with the UI-facing GetBlocked* readers, which share the
-// same cache but PROPAGATE a DB error.
+// (map[string]struct{}) signature. Every one of them is keyed on the FULL
+// User_Key, so a block list of the same open_id under another App_ID can never be
+// applied here (requirements 8.7, 12.1). They consult the shared, invalidatable
+// LRU cache first (via loadBlockList) and load from the DB on a miss. Per
+// requirement 6.7, a DB read failure is tolerated as an EMPTY set plus a log: a
+// broken block query must never fail the whole delivery (an empty set means
+// "nothing blocked", i.e., deliver). This is the deliberate contrast with the
+// UI-facing GetBlocked* readers, which share the same cache but PROPAGATE a DB
+// error.
 
-// blockedSenders returns the set of blocked sender addresses for larkID, or an
-// empty set (with a log) if the read fails (requirement 6.2/6.7).
-func (o *IO) blockedSenders(ctx context.Context, larkID string) map[string]struct{} {
-	list, err := o.loadBlockList(ctx, catSender, larkID)
-	if err != nil {
-		log.Printf("io: read blocked senders for %s failed, treating as empty: %v", larkID, err)
-		return nil
-	}
-	return toSet(list)
+// blockedSenders returns the set of blocked sender addresses for own, or an empty
+// set (with a log) if the read fails (requirements 6.2, 6.7).
+func (o *IO) blockedSenders(ctx context.Context, own Owner) map[string]struct{} {
+	return toSet(o.blockList(ctx, own, catSender))
 }
 
-// blockedDomains returns the set of blocked sender domains for larkID, or an
-// empty set (with a log) if the read fails (requirement 6.2/6.7).
-func (o *IO) blockedDomains(ctx context.Context, larkID string) map[string]struct{} {
-	list, err := o.loadBlockList(ctx, catDomain, larkID)
-	if err != nil {
-		log.Printf("io: read blocked domains for %s failed, treating as empty: %v", larkID, err)
-		return nil
-	}
-	return toSet(list)
+// blockedDomains returns the set of blocked sender domains for own, or an empty
+// set (with a log) if the read fails (requirements 6.2, 6.7).
+func (o *IO) blockedDomains(ctx context.Context, own Owner) map[string]struct{} {
+	return toSet(o.blockList(ctx, own, catDomain))
 }
 
-// blockedReceivers returns the set of blocked receiver addresses for larkID, or
-// an empty set (with a log) if the read fails (requirement 6.1/6.7).
-func (o *IO) blockedReceivers(ctx context.Context, larkID string) map[string]struct{} {
-	list, err := o.loadBlockList(ctx, catReceiver, larkID)
+// blockedReceivers returns the set of blocked receiver addresses for own, or an
+// empty set (with a log) if the read fails (requirements 6.1, 6.7).
+func (o *IO) blockedReceivers(ctx context.Context, own Owner) map[string]struct{} {
+	return toSet(o.blockList(ctx, own, catReceiver))
+}
+
+// blockList is the one tolerant read the three helpers above share: it returns
+// the block list of (own, cat) or nil plus a warning naming the App_ID, the
+// open_id and the list category (requirements 6.7, 8.9).
+func (o *IO) blockList(ctx context.Context, own Owner, cat blockCategory) []string {
+	list, err := o.loadBlockList(ctx, own.AppID, cat, own.LarkID)
 	if err != nil {
-		log.Printf("io: read blocked receivers for %s failed, treating as empty: %v", larkID, err)
+		log.Printf("io: WARNING %s open_id=%s block_list=%s read failed, treating as empty: %v",
+			o.cfg.LogTag(own.AppID), own.LarkID, string(cat), err)
 		return nil
 	}
-	return toSet(list)
+	return list
 }
 
 // senderBlockedFor reports whether the MIME From sender address or its domain is
-// in this user's block lists (requirement 6.2). An empty addr/domain (sender
+// in this User_Key's block lists (requirement 6.2). An empty addr/domain (sender
 // unparseable) is never treated as blocked, so an unparseable From does not
 // suppress an envelope-routed delivery.
-func (o *IO) senderBlockedFor(ctx context.Context, larkID, addr, domain string) bool {
+func (o *IO) senderBlockedFor(ctx context.Context, own Owner, addr, domain string) bool {
 	if addr != "" {
-		if _, ok := o.blockedSenders(ctx, larkID)[addr]; ok {
+		if _, ok := o.blockedSenders(ctx, own)[addr]; ok {
 			return true
 		}
 	}
 	if domain != "" {
-		if _, ok := o.blockedDomains(ctx, larkID)[domain]; ok {
+		if _, ok := o.blockedDomains(ctx, own)[domain]; ok {
 			return true
 		}
 	}
@@ -528,6 +657,28 @@ func domainOf(email string) string {
 		return email[i+1:]
 	}
 	return ""
+}
+
+// domainsOf renders the distinct hit domains of a group's addresses as ONE
+// comma-separated token, in first-seen order. It returns a single token rather
+// than a slice on purpose: the log lines it feeds are parsed as whitespace
+// separated key=value fields, and a %v-formatted slice ("[a.example b.example]")
+// would split one field into several (requirement 8.9).
+func domainsOf(addrs []string) string {
+	seen := make(map[string]struct{}, len(addrs))
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		d := domainOf(a)
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return strings.Join(out, ",")
 }
 
 // toSet converts a slice of strings to a set for O(1) membership tests. It

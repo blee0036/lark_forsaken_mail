@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"unicode"
 
@@ -131,7 +130,14 @@ func isCommandWord(name string) bool {
 //
 // operator is the trusted event-sender open_id used for every ownership-scoped
 // io operation and for the admin check (requirements 8.7, 17.2). lang is the
-// already-resolved display language.
+// already-resolved display language. Every io call below is keyed on the full
+// User_Key (b.app.ID, operator): the App_ID is always this Bot's own connection
+// and is NEVER parsed out of the command text (requirements 6.1, 6.2, 12.7).
+//
+// /send_all is the one administrator command; its gating lives in broadcast.go's
+// cmdSendAll, which checks "this App has an admin configured" and then "you are
+// that admin" via requireBroadcastAdmin BEFORE staging anything in pendingBc
+// (requirements 10.6, 10.17), so a non-admin can never occupy a pending slot.
 func (b *Bot) runCommand(ctx context.Context, operator, lang string, cmd parsedCommand) (dedup.Outcome, error) {
 	switch cmd.name {
 	case cmdHelp:
@@ -164,15 +170,21 @@ func (b *Bot) runCommand(ctx context.Context, operator, lang string, cmd parsedC
 // cmdBind binds a domain (requirements 3.1, 3.2, 3.7, 8.3, 8.5). A missing
 // argument shows the usage hint that guides toward the Add Domain form
 // (requirement 8.3). An unnormalizable domain is a deterministic rejection with
-// no write (requirement 8.5 / 3.2). A cross-user collision reports the domain is
-// already taken; any other error is a retryable backend failure. On success the
-// normalized domain, the MX target (cfg.MailDomain — its only user-facing role),
-// and an example address are echoed (requirement 3.7).
+// no write (requirement 8.5 / 3.2). A cross-user collision — including the same
+// open_id under a DIFFERENT App_ID — reports the domain is already taken
+// (requirement 6.5); any other error is a retryable backend failure.
+//
+// The bind is keyed on the User_Key (b.app.ID, operator): the App_ID is this
+// Bot's own connection, never anything parsed out of the command text
+// (requirements 6.1, 6.2). On success the normalized domain, the MX target, and
+// an example address are echoed (requirement 3.7); the MX target is THIS App's
+// own b.app.MailDomain (requirement 6.9), not the Global_Config mirror, which is
+// only the SMTP greeting host.
 func (b *Bot) cmdBind(ctx context.Context, operator, lang, arg string) (dedup.Outcome, error) {
 	if strings.TrimSpace(arg) == "" {
 		return b.reply(ctx, operator, i18n.T("usage_bind", lang))
 	}
-	domain, err := b.io.Bind(ctx, operator, arg)
+	domain, err := b.io.Bind(ctx, b.app.ID, operator, arg)
 	if err != nil {
 		switch {
 		case errors.Is(err, appio.ErrInvalidDomain):
@@ -183,19 +195,21 @@ func (b *Bot) cmdBind(ctx context.Context, operator, lang, arg string) (dedup.Ou
 			return b.backendError(operator, err)
 		}
 	}
-	return b.replyDone(ctx, operator, i18n.Tf("toast_bound", lang, domain, b.cfg.MailDomain, domain))
+	return b.replyDone(ctx, operator, i18n.Tf("toast_bound", lang, domain, b.app.MailDomain, domain))
 }
 
-// cmdDismiss unbinds a domain with an ownership-scoped delete (requirements 3.4,
-// 8.3, 8.5, 17.3). A missing argument shows the usage hint; an unnormalizable
-// domain is a deterministic rejection. removed == false means the domain was not
-// bound to this operator, which is reported as "not yours" so a user can never
-// infer or affect another user's binding (requirement 17.3).
+// cmdDismiss unbinds a domain with a delete scoped to the full User_Key
+// (b.app.ID, operator) (requirements 3.4, 6.1, 8.3, 8.5, 17.3). A missing
+// argument shows the usage hint; an unnormalizable domain is a deterministic
+// rejection. removed == false means the domain was not bound to this operator IN
+// THIS App — it may not exist, belong to another App_ID, or to another open_id —
+// which is reported as "not yours" so a user can never infer or affect another
+// user's (or another App's) binding (requirement 17.3).
 func (b *Bot) cmdDismiss(ctx context.Context, operator, lang, arg string) (dedup.Outcome, error) {
 	if strings.TrimSpace(arg) == "" {
 		return b.reply(ctx, operator, i18n.T("usage_dismiss", lang))
 	}
-	removed, err := b.io.RemoveDomain(ctx, operator, arg)
+	removed, err := b.io.RemoveDomain(ctx, b.app.ID, operator, arg)
 	if err != nil {
 		if errors.Is(err, appio.ErrInvalidDomain) {
 			return b.reply(ctx, operator, i18n.T("toast_domain_invalid", lang))
@@ -209,9 +223,11 @@ func (b *Bot) cmdDismiss(ctx context.Context, operator, lang, arg string) (dedup
 }
 
 // cmdList shows the operator's domains as the paginated domain-list card
-// (requirements 3.6, 7.4). It builds through the shared domainsCardJSON helper (a
-// DB error is retryable) and renders the same card the My Domains menu uses, so
-// the text command and the menu converge on one interactive result.
+// (requirements 3.6, 6.10, 7.4). It builds through the shared domainsCardJSON
+// helper — whose read is scoped to the User_Key (b.app.ID, operator), so a domain
+// bound by the same open_id under another App_ID is never listed (requirement
+// 6.10); a DB error is retryable — and renders the same card the My Domains menu
+// uses, so the text command and the menu converge on one interactive result.
 func (b *Bot) cmdList(ctx context.Context, operator, lang string) (dedup.Outcome, error) {
 	card, err := b.domainsCardJSON(ctx, operator, lang, 0)
 	if err != nil {
@@ -232,23 +248,27 @@ func (b *Bot) cmdBlocks(ctx context.Context, operator, lang string) (dedup.Outco
 }
 
 // unblock is the shared handler for the three unblock commands (requirements
-// 6.4, 8.3, 8.5, 17.3). remove is the ownership-scoped io remover for the
-// category; usageKey / invalidKey select the category-appropriate usage hint and
+// 6.4, 8.3, 8.5, 12.6, 17.3). remove is the User_Key-scoped io remover for the
+// category (an unblockFunc, so the App_ID sits right after ctx and cannot be
+// omitted); usageKey / invalidKey select the category-appropriate usage hint and
 // format-error text. A missing argument shows the usage hint (requirement 8.3);
 // an unnormalizable target is a deterministic rejection with no write
-// (requirement 8.5). The removal is idempotent from the user's view, so a
-// successful call reports "unblocked" whether or not a row was actually present.
+// (requirement 8.5). The delete is scoped to (b.app.ID, operator), so one App's
+// user can never unblock another App's entry (requirement 12.6) and the App_ID
+// never comes from the command text (requirement 12.7). The removal is
+// idempotent from the user's view, so a successful call reports "unblocked"
+// whether or not a row was actually present.
 func (b *Bot) unblock(
 	ctx context.Context,
 	operator, lang, arg string,
-	remove func(context.Context, string, string) (bool, error),
+	remove unblockFunc,
 	usageKey, invalidKey string,
 ) (dedup.Outcome, error) {
 	target := strings.TrimSpace(arg)
 	if target == "" {
 		return b.reply(ctx, operator, i18n.T(usageKey, lang))
 	}
-	if _, err := remove(ctx, operator, target); err != nil {
+	if _, err := remove(ctx, b.app.ID, operator, target); err != nil {
 		if errors.Is(err, appio.ErrInvalidTarget) {
 			return b.reply(ctx, operator, i18n.T(invalidKey, lang))
 		}
@@ -262,7 +282,10 @@ func (b *Bot) unblock(
 // shows). With a "zh"/"en" argument it persists the choice as a MANUAL
 // preference (which overrides an auto-detected value) and confirms in the newly
 // chosen language. Any other argument is an invalid format that is rejected
-// without executing (requirement 8.5).
+// without executing (requirement 8.5). The write is keyed on the User_Key
+// (b.app.ID, operator) — the App_ID of the receiving connection, never a value
+// from the command text — so the same open_id's language under any other App_ID
+// is left untouched (requirement 12.7).
 func (b *Bot) cmdLang(ctx context.Context, operator, lang, arg string) (dedup.Outcome, error) {
 	if strings.TrimSpace(arg) == "" {
 		card, err := buildLangCard(lang)
@@ -275,7 +298,7 @@ func (b *Bot) cmdLang(ctx context.Context, operator, lang, arg string) (dedup.Ou
 	if !ok {
 		return b.reply(ctx, operator, i18n.T("err_invalid_args", lang))
 	}
-	if err := b.io.SetUserLang(ctx, operator, chosen, db.LangSourceManual); err != nil {
+	if err := b.io.SetUserLang(ctx, b.app.ID, operator, chosen, db.LangSourceManual); err != nil {
 		return b.backendError(operator, err)
 	}
 	// Confirm in the newly selected language.
@@ -345,9 +368,15 @@ func (b *Bot) replyCard(ctx context.Context, operator, card string) (dedup.Outco
 // commits (requirement 16.5: the side effect already happened, so the idempotent
 // command must not be re-run just because the confirmation send failed). A send
 // failure is logged, not retried.
+//
+// The failure goes through b.logf, not log.Printf: this log point sits on the
+// domain bind / unbind path, so its line must carry `app=<App_ID>` (plus
+// `app_name=` for a named App) like every other line of those two operation
+// classes, otherwise filtering on app=<App_ID> would miss it (requirements 14.1,
+// 14.7, 14.8, 14.9).
 func (b *Bot) replyDone(ctx context.Context, operator, text string) (dedup.Outcome, error) {
 	if err := b.sender.SendText(ctx, operator, text); err != nil {
-		log.Printf("lark: confirmation reply to %s failed (side effect already applied): %v", operator, err)
+		b.logf("confirmation reply to %s failed (side effect already applied): %v", operator, err)
 	}
 	return dedup.Committed, nil
 }

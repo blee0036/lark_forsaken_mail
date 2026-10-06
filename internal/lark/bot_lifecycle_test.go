@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkapplication "github.com/larksuite/oapi-sdk-go/v3/service/application/v6"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -16,52 +15,28 @@ import (
 
 	"lark-forsaken-mail/internal/config"
 	"lark-forsaken-mail/internal/dedup"
-	appio "lark-forsaken-mail/internal/io"
 )
 
-// This file is task 18.7: the exhaustive Lark event-lifecycle / readiness /
-// startup / drain suite that bot_test.go deferred to ("The exhaustive
-// readiness-CAS barrier and drain-ordering suite lives in task 18.7"). It builds
-// on the same in-package seams bot_test.go uses (evLC, the readiness state
-// machine, wrapEvent/wrapCardEvent, signalReady/failStartup/onWSError) and the
-// newTestBot / newCommandBot / runWithTimeout helpers, driving every scenario
+// This file is the exhaustive Lark event-lifecycle / readiness / startup / drain
+// suite that bot_test.go defers to. It builds on the same in-package seams
+// bot_test.go uses (evLC, the readiness state machine, wrapEvent/wrapCardEvent,
+// signalReady/failStartup/onWSError) and the newTestBot / newTestBotPair /
+// newCommandBot / runWithTimeout helpers, driving every scenario
 // deterministically with channels and barriers rather than a live WebSocket
-// (New builds the WS client but never dials until Start).
+// (newBot builds the WS client but never dials until Start).
 //
 // Requirement coverage: 2.2 (dependency-first injection), 2.3 (readiness state
 // machine, OnReconnected), 2.7 (WS error classification), 2.8 (dedicated timer /
 // long-lived wsCtx), 2.9 (single event-lifecycle owner), 2.10 (closed-admission
 // retryable, not a success no-op), 2.13 (StopReceiving contract + drain before
-// DB), 2.14 (CAS barrier, atomic startup rollback), 15.5 (the high-risk
-// boundaries enumerated for this task).
+// DB), 2.14 (CAS barrier, atomic startup rollback), 9.9 / 9.10 / 13.9 (the
+// per-App dimension of all of the above).
+//
+// The header-only event builders (lcMsg / lcMenu / lcCard) live in bot_test.go
+// next to the rest of the fixtures.
 
 // ---------------------------------------------------------------------------
-// Minimal event builders (header-only): the lifecycle/guard machinery only
-// needs a (possibly empty) event_id, so these carry just EventV2Base. The
-// content-bearing builders (p2pMessage, botMenu, cardAction) live in
-// dispatch_test.go and are reused where a handler actually inspects the event.
-// ---------------------------------------------------------------------------
-
-func lcMsg(id string) *larkim.P2MessageReceiveV1 {
-	return &larkim.P2MessageReceiveV1{
-		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: id}},
-	}
-}
-
-func lcMenu(id string) *larkapplication.P2BotMenuV6 {
-	return &larkapplication.P2BotMenuV6{
-		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: id}},
-	}
-}
-
-func lcCard(id string) *callback.CardActionTriggerEvent {
-	return &callback.CardActionTriggerEvent{
-		EventV2Base: &larkevent.EventV2Base{Header: &larkevent.EventHeader{EventID: id}},
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Single owner of the event lifecycle (requirements 2.9, 15.5)
+// Single owner of the event lifecycle (requirement 2.9)
 // ---------------------------------------------------------------------------
 
 // TestWrapEvent_AdmittedEventRunsToCompletionDespiteMidFlightClose proves the
@@ -118,7 +93,7 @@ func TestWrapEvent_AdmittedEventRunsToCompletionDespiteMidFlightClose(t *testing
 }
 
 // ---------------------------------------------------------------------------
-// Closed admission => retryable error, never a success no-op (req 2.10, 15.5)
+// Closed admission => retryable error, never a success no-op (req 2.10)
 // ---------------------------------------------------------------------------
 
 // TestClosedAdmission_AllHandlerTypesReturnRetryableNotNoop asserts the exact
@@ -126,7 +101,8 @@ func TestWrapEvent_AdmittedEventRunsToCompletionDespiteMidFlightClose(t *testing
 // closed, a new frame's handler returns errShuttingDown (message / menu) or
 // (nil, errShuttingDown) (card) — never nil / (nil, nil), which the platform
 // would treat as a successful delivery and not retry. In every case the
-// underlying handler must not run.
+// underlying handler must not run. The Startup_Gate is open throughout, so the
+// refusal can only be the shutdown-phase one (requirements 9.16, 14.5).
 func TestClosedAdmission_AllHandlerTypesReturnRetryableNotNoop(t *testing.T) {
 	t.Run("message", func(t *testing.T) {
 		b := newTestBot(t)
@@ -193,18 +169,18 @@ func TestClosedAdmission_AllHandlerTypesReturnRetryableNotNoop(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Drain ordering: DB closed only after the event WG hits zero (req 2.13, 15.5)
+// Drain ordering: DB closed only after the event WG hits zero (req 2.13)
 // ---------------------------------------------------------------------------
 
 // TestGracefulDrain_DBClosedAfterEventWGZero asserts the invariant every
 // shutdown trigger relies on. All three triggers in main.run()'s select — an OS
-// signal (SIGINT/SIGTERM), a fatal Lark WebSocket error (bot.Errors()), and a
-// fatal SMTP error (smtp.Errors()) — funnel into the SAME gracefulShutdown
-// ordering: bot.StopReceiving() -> bot.WaitEventsZero() -> bot.Close() -> ... ->
-// db.Close(). With a controllable blocking handler in flight, the event WG stays
-// non-zero, so the DB close (modeled by a sentinel) cannot happen until the
-// handler completes. The trigger only decides the process exit code, not the
-// teardown ordering, so the same invariant is asserted for each.
+// signal (SIGINT/SIGTERM), a fatal Lark WebSocket error (Manager.Errors()), and
+// a fatal SMTP error (smtp.Errors()) — funnel into the SAME gracefulShutdown
+// ordering: StopReceivingAll -> WaitEventsZeroAll -> Close -> ... -> db.Close().
+// With a controllable blocking handler in flight, the event WG stays non-zero, so
+// the DB close (modeled by a sentinel) cannot happen until the handler completes.
+// The trigger only decides the process exit code, not the teardown ordering, so
+// the same invariant is asserted for each.
 func TestGracefulDrain_DBClosedAfterEventWGZero(t *testing.T) {
 	for _, trigger := range []string{"os-signal", "lark-ws-fatal", "smtp-fatal"} {
 		t.Run(trigger, func(t *testing.T) {
@@ -225,7 +201,7 @@ func TestGracefulDrain_DBClosedAfterEventWGZero(t *testing.T) {
 			var dbClosed atomic.Bool
 			shutdownDone := make(chan struct{})
 			go func() {
-				// main.gracefulShutdown step ① (stopBot) ... then eventually ④.
+				// main.gracefulShutdown step ① (stop the Bot layer) ... then ④.
 				b.StopReceiving()
 				b.WaitEventsZero()
 				b.Close()
@@ -256,8 +232,62 @@ func TestGracefulDrain_DBClosedAfterEventWGZero(t *testing.T) {
 	}
 }
 
+// TestGracefulDrain_EveryAppStopsBeforeAnyCounterIsAwaited is the multi-App
+// dimension of the shutdown ordering (requirement 9.9): the Manager closes
+// admission on EVERY App first and only then waits for the counters, so one
+// App's slow in-flight handler cannot delay another App's stop — and the DB
+// close still waits for both.
+func TestGracefulDrain_EveryAppStopsBeforeAnyCounterIsAwaited(t *testing.T) {
+	a, b := newTestBotPair(t)
+
+	// One long-running event in flight on app-a only.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	wrapA := wrapEvent(a, func(context.Context, *larkim.P2MessageReceiveV1) (dedup.Outcome, error) {
+		close(started)
+		<-release
+		return dedup.Committed, nil
+	})
+	evtDone := make(chan error, 1)
+	go func() { evtDone <- wrapA(context.Background(), lcMsg("a-slow")) }()
+	<-started
+
+	// Step ①: stop receiving on every App. This must not block on app-a's
+	// in-flight handler, so app-b's stop is observable immediately.
+	runWithTimeout(t, time.Second, func() {
+		a.StopReceiving()
+		b.StopReceiving()
+	})
+	if b.evLC.enter() {
+		t.Fatal("app-b admission is still open after StopReceivingAll")
+	}
+
+	// Step ②: only now are the counters awaited, and app-a's is still non-zero.
+	var drained atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		a.WaitEventsZero()
+		b.WaitEventsZero()
+		drained.Store(true)
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if drained.Load() {
+		t.Fatal("WaitEventsZeroAll returned while app-a still had an event in flight")
+	}
+
+	close(release)
+	if err := <-evtDone; err != nil {
+		t.Fatalf("app-a in-flight event = %v, want nil (definite result)", err)
+	}
+	runWithTimeout(t, 2*time.Second, func() { <-done })
+	if !drained.Load() {
+		t.Fatal("WaitEventsZeroAll did not return after every App drained")
+	}
+}
+
 // ---------------------------------------------------------------------------
-// Readiness state machine: bidirectional CAS barrier (req 2.3, 2.14, 15.5)
+// Readiness state machine: bidirectional CAS barrier (req 2.3, 2.14, 9.10)
 // ---------------------------------------------------------------------------
 
 // TestReadinessBarrier_ReadyWinsKeepsAdmissionOpen is direction (a): when
@@ -295,15 +325,17 @@ func TestReadinessBarrier_ReadyWinsKeepsAdmissionOpen(t *testing.T) {
 
 // TestReadinessBarrier_FailWinsClosesAdmissionLateReconnectNotDispatched is
 // direction (b): when failStartup wins the starting->failed CAS first (here the
-// startup-timeout cause), it returns the cause, closes event admission before
-// returning, and drains the event WG to zero — so a subsequent DB close is safe.
-// A late OnReconnected (signalReady) is then a no-op, and — crucially — events
-// are NOT dispatched after the failed startup: a new frame gets a retryable
-// error and the handler never runs (the "timeout 后重连成功 → 不分发事件" case).
+// startup-timeout cause), it returns the cause naming this App, closes event
+// admission before returning, and drains the event WG to zero — so a subsequent
+// DB close is safe. A late OnReconnected (signalReady) is then a no-op, and —
+// crucially — events are NOT dispatched after the failed startup: a new frame
+// gets a retryable error and the handler never runs (the "timeout 后重连成功 →
+// 不分发事件" case).
 func TestReadinessBarrier_FailWinsClosesAdmissionLateReconnectNotDispatched(t *testing.T) {
 	b := newTestBot(t)
 
-	if err := b.failStartup(ErrWSNotReady); !errors.Is(err, ErrWSNotReady) {
+	err := b.failStartup(ErrWSNotReady)
+	if !errors.Is(err, ErrWSNotReady) {
 		t.Fatalf("failStartup = %v, want ErrWSNotReady", err)
 	}
 	if readyState(b.state.Load()) != stFailed {
@@ -355,13 +387,18 @@ func TestReadinessBarrier_FailWinsClosesAdmissionLateReconnectNotDispatched(t *t
 // is closed, and admission stays open; if fail wins, failStartup returns the
 // cause, readyCh stays open, and admission is closed. The state must never be
 // left as starting.
+//
+// Every iteration builds a fresh Bot but reuses ONE process-shared dedup cache
+// and pending store — the state machine touches neither, and reusing them keeps
+// the loop from starting (and having to stop) 400 janitor goroutines.
 func TestReadinessBarrier_ConcurrentCAS(t *testing.T) {
 	const iters = 400
-	cfg := &config.Config{Platform: config.PlatformFeishu, AppID: "a", AppSecret: "b"}
+	gate, shared := openGate(), newSharedDeps(t)
+	app := testApp(testAppAID, testLarkAppIDA, config.PlatformFeishu)
 	cause := errors.New("startup timeout")
 
 	for i := 0; i < iters; i++ {
-		b := New(context.Background(), cfg, appio.New(cfg, nil))
+		b := newBotWith(t, app, gate, shared)
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -401,23 +438,77 @@ func TestReadinessBarrier_ConcurrentCAS(t *testing.T) {
 		default:
 			t.Fatalf("iter %d: final state = %d, want ready or failed", i, st)
 		}
+	}
+}
 
-		b.dedupCache.Close() // stop the janitor (idempotent if failStartup already did)
+// TestReadinessBarrier_ConcurrentCASAcrossApps races the two directions on TWO
+// Apps at once, on Bots that share the process-level gate and stores. Whatever
+// each App's winner is, one App's resolution must never leave the other App in
+// an inconsistent state — the state machine and the admission gate are per App
+// (requirement 9.10).
+func TestReadinessBarrier_ConcurrentCASAcrossApps(t *testing.T) {
+	const iters = 200
+	gate, shared := openGate(), newSharedDeps(t)
+	appA := testApp(testAppAID, testLarkAppIDA, config.PlatformFeishu)
+	appB := testApp(testAppBID, testLarkAppIDB, config.PlatformLark)
+	cause := errors.New("startup timeout")
+
+	for i := 0; i < iters; i++ {
+		a := newBotWith(t, appA, gate, shared)
+		b := newBotWith(t, appB, gate, shared)
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var aFail, bFail error
+		wg.Add(4)
+		go func() { defer wg.Done(); <-start; a.signalReady() }()
+		go func() { defer wg.Done(); <-start; aFail = a.failStartup(cause) }()
+		go func() { defer wg.Done(); <-start; b.signalReady() }()
+		go func() { defer wg.Done(); <-start; bFail = b.failStartup(cause) }()
+		close(start)
+		wg.Wait()
+
+		for _, c := range []struct {
+			bot     *Bot
+			failRet error
+		}{{a, aFail}, {b, bFail}} {
+			switch st := readyState(c.bot.state.Load()); st {
+			case stReady:
+				if c.failRet != nil {
+					t.Fatalf("iter %d app %s: ready won but failStartup returned %v", i, c.bot.AppID(), c.failRet)
+				}
+				if !c.bot.evLC.enter() {
+					t.Fatalf("iter %d app %s: ready won but admission was closed", i, c.bot.AppID())
+				}
+				c.bot.evLC.leave()
+			case stFailed:
+				if !errors.Is(c.failRet, cause) {
+					t.Fatalf("iter %d app %s: fail won but failStartup returned %v", i, c.bot.AppID(), c.failRet)
+				}
+				if c.bot.evLC.enter() {
+					t.Fatalf("iter %d app %s: fail won but admission is still open", i, c.bot.AppID())
+				}
+			default:
+				t.Fatalf("iter %d app %s: final state = %d, want ready or failed", i, c.bot.AppID(), st)
+			}
+		}
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Dependency-injection window (requirements 2.2, 15.5)
+// Dependency-injection window (requirement 2.2, 9.5)
 // ---------------------------------------------------------------------------
 
-// TestDependencyInjectionWindow_ImmediateEventSeesReadyIO models main's
-// dependency-first injection: the bot is fully wired (io + Sender) BEFORE
-// readiness fires, exactly as main injects the Sender before bot.Start. When
-// OnReady fires and an event arrives in the same instant, the handler must
-// observe a fully-initialized IO — never nil / half-initialized — and perform
-// its side effect without a nil dereference.
+// TestDependencyInjectionWindow_ImmediateEventSeesReadyIO models the Manager's
+// dependency-first injection: the Bot is fully wired (io + a Sender registered
+// in the App_Registry for its App_ID) BEFORE readiness fires, exactly as the
+// Manager registers every App's runtime before the first WebSocket opens
+// (requirement 9.5). When OnReady fires and an event arrives in the same
+// instant, the handler must observe a fully-initialized IO — never nil /
+// half-initialized — and perform its side effect against ITS OWN App's data
+// without a nil dereference.
 func TestDependencyInjectionWindow_ImmediateEventSeesReadyIO(t *testing.T) {
-	b, rec := newCommandBot(t) // io + recording Sender already injected
+	b, rec := newCommandBot(t) // io + registered per-App Sender already injected
 	if b.io == nil {
 		t.Fatal("io must be injected before Start (dependency-first)")
 	}
@@ -435,11 +526,11 @@ func TestDependencyInjectionWindow_ImmediateEventSeesReadyIO(t *testing.T) {
 		t.Fatalf("immediate event on ready = %v, want nil", err)
 	}
 
-	// The handler observed a working IO: the domain bind side effect landed and a
-	// reply was sent (no nil-IO panic).
-	domains, err := b.io.GetUserDomains(context.Background(), "ou_user")
+	// The handler observed a working IO: the domain bind side effect landed under
+	// THIS App's App_ID and a reply was sent (no nil-IO panic).
+	domains, err := b.io.GetUserDomains(context.Background(), b.AppID(), "ou_user")
 	if err != nil || len(domains) != 1 || domains[0] != "example.com" {
-		t.Fatalf("immediate event side effect: domains=%v err=%v", domains, err)
+		t.Fatalf("immediate event side effect for app %s: domains=%v err=%v", b.AppID(), domains, err)
 	}
 	if rec.count() == 0 {
 		t.Fatal("immediate event produced no reply")
@@ -449,7 +540,7 @@ func TestDependencyInjectionWindow_ImmediateEventSeesReadyIO(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// WS error classification and reconnection timing (req 2.3, 2.7, 2.8, 15.5)
+// WS error classification and reconnection timing (req 2.3, 2.7, 2.8, 9.8)
 // ---------------------------------------------------------------------------
 
 // TestOrdinaryErrorThenReconnectBeforeTimeoutBecomesReady covers "first ordinary
@@ -515,5 +606,30 @@ func TestFatalClientErrorQueuedToInitErrAndErrors(t *testing.T) {
 		}
 	default:
 		t.Fatal("fatal *ClientError was not queued to Errors()")
+	}
+}
+
+// TestFatalClientErrorIsPerApp locks the App dimension of requirement 9.8: a
+// fatal error on one App's WebSocket lands on THAT App's channel only. Stamping
+// it with the App_ID and collapsing several Apps' failures into one process-wide
+// exit is the Manager's job, so a Bot must not leak the error sideways.
+func TestFatalClientErrorIsPerApp(t *testing.T) {
+	a, b := newTestBotPair(t)
+
+	a.onWSError(larkws.NewClientError(1, "invalid app credentials"))
+
+	if len(b.errCh) != 0 {
+		t.Fatalf("app-b Errors() received app-a's fatal error (len=%d)", len(b.errCh))
+	}
+	if len(b.initErr) != 0 {
+		t.Fatalf("app-b initErr received app-a's fatal error (len=%d)", len(b.initErr))
+	}
+	select {
+	case got := <-a.Errors():
+		if got == nil {
+			t.Fatal("app-a Errors() delivered a nil error")
+		}
+	default:
+		t.Fatal("app-a did not receive its own fatal error")
 	}
 }

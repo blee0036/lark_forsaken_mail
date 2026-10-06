@@ -23,6 +23,25 @@ var (
 	// ErrEmptyLocalPart is returned by Email when the local part (everything
 	// before the last '@') is empty.
 	ErrEmptyLocalPart = errors.New("normalize: empty local part")
+	// ErrDomainTooLong is returned by Domain when the normalized (punycode)
+	// domain exceeds MaxDomainLength characters.
+	ErrDomainTooLong = errors.New("normalize: domain too long")
+	// ErrLabelTooLong is returned by Domain when any label of the normalized
+	// (punycode) domain exceeds MaxLabelLength characters.
+	ErrLabelTooLong = errors.New("normalize: domain label too long")
+)
+
+// DNS length limits enforced on the NORMALIZED (punycode) form of a domain.
+// The limits are checked after the IDNA conversion because punycode encoding
+// grows non-ASCII labels: a Unicode label short enough to look valid may well
+// exceed the label limit once encoded.
+const (
+	// MaxDomainLength is the maximum length of a domain name in presentation
+	// form: the 255-octet wire limit minus the length octet of the first label
+	// and the terminating zero octet of the root label.
+	MaxDomainLength = 253
+	// MaxLabelLength is the maximum length of a single DNS label (RFC 1035).
+	MaxLabelLength = 63
 )
 
 // domainProfile is the single IDNA profile used for all domain normalization.
@@ -50,11 +69,18 @@ var domainProfile = idna.New(
 //
 //  1. trims surrounding whitespace,
 //  2. strips any trailing DNS root dot(s),
-//  3. lowercases and converts to punycode (ASCII) via IDNA2008.
+//  3. lowercases and converts to punycode (ASCII) via IDNA2008,
+//  4. enforces the DNS length limits on the RESULT: at most MaxDomainLength
+//     characters in total and MaxLabelLength per label.
+//
+// Keeping the length check here rather than in the callers means the config
+// layer and the runtime routing/binding paths can never disagree about which
+// host names are acceptable.
 //
 // The result is deterministic and idempotent: Domain(x) equals
-// Domain(Domain(x)) for every input for which the first call succeeds. Empty or
-// malformed input yields an empty string and a non-nil error.
+// Domain(Domain(x)) for every input for which the first call succeeds. Empty,
+// malformed, or over-long input yields an empty string and a non-nil error;
+// callers therefore never see a half-normalized value.
 func Domain(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	// Strip trailing DNS root dot(s) before the IDNA conversion: a trailing dot
@@ -68,6 +94,20 @@ func Domain(s string) (string, error) {
 		// ToASCII returns a (partially) processed string alongside the error;
 		// discard it so callers never persist a half-normalized value.
 		return "", fmt.Errorf("normalize: invalid domain %q: %w", s, err)
+	}
+	// Length validation runs on the post-IDNA value, which is pure ASCII, so
+	// len() is the character count. Over-long input is rejected outright rather
+	// than truncated: a truncated host name would silently route mail somewhere
+	// else.
+	if len(ascii) > MaxDomainLength {
+		return "", fmt.Errorf("normalize: domain %q is %d characters after normalization (max %d): %w",
+			s, len(ascii), MaxDomainLength, ErrDomainTooLong)
+	}
+	for _, label := range strings.Split(ascii, ".") {
+		if len(label) > MaxLabelLength {
+			return "", fmt.Errorf("normalize: domain %q has a %d-character label after normalization (max %d): %w",
+				s, len(label), MaxLabelLength, ErrLabelTooLong)
+		}
 	}
 	// The profile already case-folds during mapping; ToLower makes the lowercase
 	// invariant explicit and is a no-op for the lowercase ASCII that punycode

@@ -3,8 +3,10 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -14,12 +16,28 @@ import (
 	"lark-forsaken-mail/internal/config"
 )
 
+// ErrInvalidAppID is the single rejection reason every user-scoped read and
+// write reports before touching the database (requirement 4.11).
+var ErrInvalidAppID = errors.New("db: invalid app_id")
+
+// requireAppID is the first line of every exported method that takes an appID
+// parameter. It reuses config.ValidAppID — the single decision point for App_ID
+// shape — and, on rejection, returns an error carrying the offending value while
+// executing NO SQL: the database is untouched and so is the in-memory routing
+// map (requirement 4.11).
+func requireAppID(appID string) error {
+	if !config.ValidAppID(appID) {
+		return fmt.Errorf("%w: %q", ErrInvalidAppID, appID)
+	}
+	return nil
+}
+
 // Broadcast job status vocabulary. The broadcast_job.status column is
 // constrained by application logic to this set, and the state machine
 // pending -> running -> done | failed | interrupted governs the allowed
-// transitions (requirement 13.11). The transition methods themselves live in a
-// sibling file (task 5.5); only the constants and the startup recovery sweep
-// (RecoverInterruptedBroadcasts) are defined here alongside the schema.
+// transitions (requirement 13.11). The transition methods and the startup
+// recovery sweep (RecoverInterruptedBroadcasts) live in broadcast.go; only the
+// constants are defined here alongside the schema.
 const (
 	BroadcastStatusPending     = "pending"
 	BroadcastStatusRunning     = "running"
@@ -61,8 +79,13 @@ type DB struct {
 }
 
 // New opens (creating if necessary) the SQLite database at cfg.DSN(), enables
-// WAL journaling, auto-creates the schema, and starts the periodic WAL
-// checkpoint goroutine.
+// WAL journaling and starts the periodic WAL checkpoint goroutine.
+//
+// New deliberately creates NO tables. Every piece of DDL belongs to the Migrator
+// (decision D8), so a brand new database and a populated v1 database walk the
+// exact same statement sequence: on an empty database the Migrator simply records
+// every table as absent and copies nothing (requirements 5.9, 5.12). Callers must
+// therefore run NewMigrator(d).Migrate(ctx) before the first query.
 //
 // foreign_keys and busy_timeout are NOT set here with one-time PRAGMAs: they are
 // per-connection settings carried in the DSN so they apply to every connection
@@ -94,93 +117,52 @@ func New(cfg *config.Config) (*DB, error) {
 		checkpointDone:    make(chan struct{}),
 	}
 
-	if err := d.initSchema(); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("initialize schema: %w", err)
-	}
-
 	d.startPeriodicCheckpoint(checkpointInterval)
 	return d, nil
 }
 
-// initSchema creates every table (and supporting index) if it does not already
-// exist (requirement 11.4). CREATE ... IF NOT EXISTS makes New idempotent across
-// restarts. User identity columns store the Lark open_id as TEXT (requirement
-// 11.5). The default_domain foreign key references domain_user(domain) — a
-// PRIMARY KEY, hence a valid FK target — and cascades on delete so unbinding a
-// domain that is also the user's default clears the default_domain row
-// automatically (requirement 3.4).
-func (d *DB) initSchema() error {
-	const schema = `
-CREATE TABLE IF NOT EXISTS domain_user (
-    domain  TEXT PRIMARY KEY,
-    lark_id TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS domain_user_lark_id_idx ON domain_user (lark_id);
-
-CREATE TABLE IF NOT EXISTS default_domain (
-    lark_id TEXT PRIMARY KEY,
-    domain  TEXT NOT NULL UNIQUE,
-    FOREIGN KEY (domain) REFERENCES domain_user (domain) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS block_sender (
-    lark_id TEXT NOT NULL,
-    target  TEXT NOT NULL,
-    PRIMARY KEY (lark_id, target)
-);
-
-CREATE TABLE IF NOT EXISTS block_domain (
-    lark_id TEXT NOT NULL,
-    target  TEXT NOT NULL,
-    PRIMARY KEY (lark_id, target)
-);
-
-CREATE TABLE IF NOT EXISTS block_receiver (
-    lark_id TEXT NOT NULL,
-    target  TEXT NOT NULL,
-    PRIMARY KEY (lark_id, target)
-);
-
-CREATE TABLE IF NOT EXISTS user_settings (
-    lark_id     TEXT PRIMARY KEY,
-    lang        TEXT NOT NULL DEFAULT '',
-    lang_source TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS broadcast_job (
-    request_id    TEXT PRIMARY KEY,
-    message       TEXT NOT NULL DEFAULT '',
-    status        TEXT NOT NULL DEFAULT 'pending',
-    total         INTEGER NOT NULL DEFAULT 0,
-    sent          INTEGER NOT NULL DEFAULT 0,
-    failed        INTEGER NOT NULL DEFAULT 0,
-    error_summary TEXT NOT NULL DEFAULT '',
-    created_at    INTEGER NOT NULL DEFAULT 0,
-    updated_at    INTEGER NOT NULL DEFAULT 0
-);`
-
-	if _, err := d.db.Exec(schema); err != nil {
-		return fmt.Errorf("create tables: %w", err)
+// AppIDsInUse returns the union of the app_id column values of the seven tables
+// of requirement 5.4, in ascending byte order (requirement 5.10). Startup
+// compares it against the configured App_IDs to find Orphan_App_IDs — App_IDs
+// that own rows but are no longer configured — whose data is kept and only warned
+// about.
+//
+// The table list comes from migrationTables so the union can never drift out of
+// sync with the set of tables the Migrator maintains. Sorting happens in Go
+// rather than via ORDER BY: sort.Strings compares byte by byte, which is the
+// comparison rule App_IDs use everywhere in the system (requirement 4.14), with
+// no dependency on the collation SQLite happens to pick.
+func (d *DB) AppIDsInUse(ctx context.Context) ([]string, error) {
+	var b strings.Builder
+	for i, t := range migrationTables {
+		if i > 0 {
+			b.WriteString(" UNION ")
+		}
+		b.WriteString(`SELECT app_id FROM "`)
+		b.WriteString(t)
+		b.WriteString(`"`)
 	}
-	return nil
-}
 
-// RecoverInterruptedBroadcasts is the startup crash fallback: any broadcast job
-// left in pending or running from a previous, non-graceful shutdown is moved to
-// interrupted so it is never silently resumed (requirements 11.10 and 13.6).
-// Graceful shutdown finalizes jobs on its own; this only catches leftovers.
-func (d *DB) RecoverInterruptedBroadcasts(ctx context.Context) error {
-	const q = `UPDATE broadcast_job
-	              SET status = ?, updated_at = ?
-	            WHERE status IN (?, ?)`
-	if _, err := d.db.ExecContext(ctx, q,
-		BroadcastStatusInterrupted, time.Now().Unix(),
-		BroadcastStatusPending, BroadcastStatusRunning,
-	); err != nil {
-		return fmt.Errorf("recover interrupted broadcasts: %w", err)
+	rows, err := d.db.QueryContext(ctx, b.String())
+	if err != nil {
+		return nil, fmt.Errorf("db: select app_ids in use: %w", err)
 	}
-	return nil
+	defer func() { _ = rows.Close() }()
+
+	var appIDs []string
+	for rows.Next() {
+		var appID string
+		if err := rows.Scan(&appID); err != nil {
+			return nil, fmt.Errorf("db: scan app_id in use: %w", err)
+		}
+		appIDs = append(appIDs, appID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("db: select app_ids in use: %w", err)
+	}
+
+	sort.Strings(appIDs)
+	return appIDs, nil
 }
 
 // Checkpoint flushes WAL frames into the main database file and truncates the

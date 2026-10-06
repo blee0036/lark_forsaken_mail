@@ -467,13 +467,21 @@ func TestAllCardsAreValidSchema20(t *testing.T) {
 	}
 }
 
-// identityKey reports whether a JSON key looks like a user identifier that must
-// never appear in a card (requirement 17.2: the operator is derived server-side
-// from the event, never carried in a client-visible value).
+// identityKey reports whether a JSON key looks like an identity a card must never
+// carry. Two families are forbidden for the same reason:
+//
+//   - USER identifiers (requirement 17.2): the operator is derived server-side
+//     from the trusted event sender, never from a client-visible value;
+//   - APP identifiers (requirements 6.2, 9.2, 10.1, 12.7): the App an operation
+//     belongs to is decided by the connection that delivered the event, so an
+//     App_ID in a card value would be an attribution channel that must not exist
+//     — a forged value could otherwise move an operation to another App.
 func identityKey(k string) bool {
 	switch strings.ToLower(k) {
 	case "open_id", "openid", "user_id", "userid", "user", "uid",
 		"operator", "operator_id", "sender", "sender_id", "union_id", "tenant_key":
+		return true
+	case "app_id", "appid", "app", "lark_app_id":
 		return true
 	}
 	return false
@@ -499,11 +507,31 @@ func assertNoIdentityKeys(t *testing.T, card string, v any) {
 }
 
 // TestCardValuesCarryNoUserIdentifier verifies that NO card — anywhere in its
-// structure, including every button/form callback value — embeds a user
-// identifier (requirement 17.2). This locks the invariant that authorization is
-// always by the trusted event operator, never by a client-supplied value.
+// structure, including every button/form callback value — embeds a user OR an App
+// identifier (requirements 17.2, 9.2, 10.1). This locks the invariant that both
+// attributions are server-side: the user comes from the trusted event operator and
+// the App from the connection that delivered the event, never from a
+// client-supplied value.
 func TestCardValuesCarryNoUserIdentifier(t *testing.T) {
 	for _, c := range allBuilderCards(t) {
 		assertNoIdentityKeys(t, c.name, mustCardMap(t, c.json))
+	}
+}
+
+// TestCardsCarryNoAppIdentifierValue is the value-side half of the App-attribution
+// red line: beyond forbidding App_ID-looking KEYS (above), no configured App_ID,
+// App name or Lark_App_ID may appear anywhere in a rendered card — not in a
+// callback value and not in visible text (requirements 10.2, 13.2). A card that
+// named its App would let a client echo it back, and a card that named ANOTHER App
+// would leak the deployment's tenancy.
+func TestCardsCarryNoAppIdentifierValue(t *testing.T) {
+	// The identities of the harness Apps; none of them may occur in any card.
+	forbidden := []string{testAppAID, testAppBID, testLarkAppIDA, testLarkAppIDB}
+	for _, c := range allBuilderCards(t) {
+		for _, id := range forbidden {
+			if strings.Contains(c.json, id) {
+				t.Errorf("card %q embeds the App identity %q: %s", c.name, id, c.json)
+			}
+		}
 	}
 }

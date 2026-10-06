@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	netsmtp "net/smtp"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,10 +23,15 @@ import (
 // testCfg builds a minimal, valid configuration for the SMTP server. Callers may
 // tweak individual fields (e.g. MaxMessageBytes) before calling New. Port 0 asks
 // the OS for a free port so tests never collide.
+//
+// The greeting host comes from GreetDomain — the service's own mail host that
+// config resolves from Global_Config's mail_domain (requirement 1.4) — and not
+// from the transitional Config.MailDomain mirror, which no longer feeds the
+// greeting and disappears entirely once every caller takes a config.App.
 func testCfg() *config.Config {
 	return &config.Config{
-		MailDomain: "example.com",
-		Mailin:     config.MailinConfig{Host: "127.0.0.1", Port: 0},
+		GreetDomain: "mx.example.com",
+		Mailin:      config.MailinConfig{Host: "127.0.0.1", Port: 0},
 		Limits: config.LimitsConfig{
 			MaxMessageBytes:         1 << 20,
 			MaxAttachmentBytes:      20 << 20,
@@ -63,6 +70,107 @@ func TestNewSetsPositiveTimeoutsAndLimits(t *testing.T) {
 	if s.inner.MaxMessageBytes != 4242 {
 		t.Errorf("MaxMessageBytes = %d, want 4242", s.inner.MaxMessageBytes)
 	}
+}
+
+// assertGreetingHost starts a server built from cfg and checks the EHLO/greeting
+// host name twice: on the go-smtp server that New configured, and on the 220 line
+// a real client reads off the wire — the wire form being what an MX peer actually
+// sees. It shuts the server down before returning.
+func assertGreetingHost(t *testing.T, cfg *config.Config) {
+	t.Helper()
+
+	s := New(cfg)
+	if s.inner.Domain != cfg.GreetDomain {
+		t.Errorf("configured greeting host = %q, want cfg.GreetDomain %q", s.inner.Domain, cfg.GreetDomain)
+	}
+	if err := s.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		s.Serve(func(*ParsedMail) {})
+		close(serveDone)
+	}()
+	defer func() {
+		s.CloseAdmission()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+		s.HardClose()
+		<-serveDone
+	}()
+
+	conn, err := net.Dial("tcp", s.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read greeting: %v", err)
+	}
+	if !strings.HasPrefix(line, "220 ") {
+		t.Fatalf("greeting = %q, want a 220 line", line)
+	}
+	// go-smtp writes "220 <domain> ESMTP Service Ready", so the host is token 2.
+	fields := strings.Fields(line)
+	if len(fields) < 2 || fields[1] != cfg.GreetDomain {
+		t.Errorf("greeting host = %q, want %q (greeting line %q)", strings.Join(fields[1:], " "), cfg.GreetDomain, line)
+	}
+}
+
+// TestNewGreetHostIsGreetDomain pins the greeting host to cfg.GreetDomain
+// (requirement 1.4): the service's own mail host, the name every MX record
+// targets. It is deliberately not any App's default_mail_domain and takes no part
+// in domain allocation.
+func TestNewGreetHostIsGreetDomain(t *testing.T) {
+	cfg := testCfg()
+	cfg.GreetDomain = "mx.greeting.example"
+
+	assertGreetingHost(t, cfg)
+}
+
+// TestNewGreetHostFallsBackToSmallestAppIDMailDomain covers requirement 1.10:
+// when Global_Config has no mail_domain, the greeting host is the mail_domain of
+// the App with the smallest App_ID. The config is loaded from a real file rather
+// than hand-built, so this exercises the resolution rule end to end — config
+// picks the value and the SMTP server greets with exactly it.
+func TestNewGreetHostFallsBackToSmallestAppIDMailDomain(t *testing.T) {
+	dir := t.TempDir()
+	// No top-level mail_domain. The apps are written in reverse App_ID order so a
+	// "first element wins" implementation would pick the wrong one.
+	body := `{
+	  "default_lang": "zh",
+	  "data_dir": "` + filepath.ToSlash(dir) + `",
+	  "mailin": {"host": "127.0.0.1", "port": 2525},
+	  "apps": [
+	    {"id": "zulu", "platform": "feishu", "mail_domain": "mx.zulu.example",
+	     "app_id": "cli_zulu", "app_secret": "s"},
+	    {"id": "alpha", "platform": "feishu", "mail_domain": "MX.Alpha.Example.",
+	     "app_id": "cli_alpha", "app_secret": "s"}
+	  ]
+	}`
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	// The fallback must name "alpha" (smallest App_ID) and hand over its
+	// normalized mail_domain, not the raw text.
+	if cfg.GreetDomain != "mx.alpha.example" || cfg.GreetDomainSource != "alpha" {
+		t.Fatalf("GreetDomain/GreetDomainSource = %q/%q, want mx.alpha.example/alpha",
+			cfg.GreetDomain, cfg.GreetDomainSource)
+	}
+	// Ask the OS for a free port so the test never collides with a real service.
+	cfg.Mailin.Port = 0
+
+	assertGreetingHost(t, cfg)
 }
 
 // --- Session.Data unit tests (no TCP) ---

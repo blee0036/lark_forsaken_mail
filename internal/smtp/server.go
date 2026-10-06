@@ -14,7 +14,7 @@ import (
 	"lark-forsaken-mail/internal/config"
 )
 
-// defaultGreetDomain is used for the SMTP greeting when no mail domain is
+// defaultGreetDomain is used for the SMTP greeting when no greeting domain is
 // configured (e.g. in tests that build a minimal config).
 const defaultGreetDomain = "localhost"
 
@@ -54,11 +54,13 @@ type Server struct {
 // taken from config; MaxMessageBytes drives go-smtp's size limit that yields
 // the 552 rejection (requirement 1.8).
 func New(cfg *config.Config) *Server {
-	// The EHLO/greeting name is the service's own mail host, i.e. cfg.MailDomain
-	// (e.g. "mx.example.com") — the same name every MX record targets. It is
-	// deliberately NOT cfg.DefaultMailDomain, which only names the parent domain
-	// used to allocate user domains.
-	greet := cfg.MailDomain
+	// The EHLO/greeting name is the service's own mail host, i.e. cfg.GreetDomain
+	// (e.g. "mx.example.com") — the same name every MX record targets. Config
+	// already resolved it from Global_Config's mail_domain, falling back to the
+	// mail_domain of the App with the smallest App_ID (requirements 1.4, 1.10),
+	// and normalized it. It never takes part in domain allocation, so it is
+	// deliberately NOT any App's default_mail_domain.
+	greet := cfg.GreetDomain
 	if greet == "" {
 		greet = defaultGreetDomain
 	}

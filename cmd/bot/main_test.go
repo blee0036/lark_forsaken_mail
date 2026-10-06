@@ -17,20 +17,23 @@ import (
 	"lark-forsaken-mail/internal/smtp"
 )
 
-// This file is the orchestration slice of task 18.7: it exercises main's OWN
-// teardown helpers (stopBot, drainSMTP, gracefulShutdown) with the real db / io
-// / lark / smtp wiring — the parts that live above any single package and that
-// the in-package lark suite (bot_lifecycle_test.go) cannot reach. It covers the
-// two orchestration boundaries the task calls out:
+// This file is the orchestration slice of task 18.7 / 17.4: it exercises main's
+// OWN teardown helpers (stopBotLayer, drainSMTP, gracefulShutdown) with the real
+// db / io / lark / smtp wiring — the parts that live above any single package and
+// that the in-package lark suite (bot_lifecycle_test.go, manager_test.go) cannot
+// reach. It covers the two orchestration boundaries the task calls out:
 //
 //   - the SMTP-bind-failure rollback walks the SAME StopReceiving contract as a
-//     normal shutdown, returns without log.Fatal, and closes the DB (req 2.5 /
-//     2.14 / 15.5);
+//     normal shutdown — now the MULTI-APP contract of stopBotLayer
+//     (StopReceivingAll -> WaitEventsZeroAll -> Close) — returns without
+//     log.Fatal, and closes the DB (requirements 2.5 / 2.14 / 15.5);
 //   - gracefulShutdown closes the DB LAST — only after the broadcast task group
-//     has drained — proven with a controllable blocking send (req 2.13 / 15.5).
+//     has drained — proven with a controllable blocking send (requirements 2.13 /
+//     15.5).
 //
-// No live WebSocket is involved: lark.New builds the WS client but never dials,
-// and these tests never call bot.Start.
+// No live WebSocket is involved: lark.NewManager builds one WS client per App but
+// never dials (newBot connects nothing), and these tests never call
+// mgr.StartAll.
 
 // blockingSender is a Sender whose SendText signals it has been entered (once)
 // and then blocks until released, letting a test park the broadcast worker
@@ -50,19 +53,40 @@ func (s *blockingSender) SendText(_ context.Context, _, _ string) error {
 func (s *blockingSender) SendCard(context.Context, string, string) error         { return nil }
 func (s *blockingSender) SendFile(context.Context, string, string, []byte) error { return nil }
 
-// writeTestConfig writes a minimal valid config.json (with an optional extra
-// JSON fragment appended after the required fields, e.g. a "mailin" block) and
-// loads it. The data dir is a writable temp dir so db.New succeeds.
+// The two App_IDs of the test configuration. Two Apps rather than one is what
+// makes stopBotLayer's "ALL Apps stop receiving, THEN all counters are awaited"
+// contract (requirement 9.9) actually exercised by these orchestration tests.
+const (
+	testAppA = "app-a"
+	testAppB = "app-b"
+)
+
+// writeTestConfig writes a minimal valid multi-App config.json (with an optional
+// extra top-level JSON fragment appended after the apps array, e.g. a "mailin"
+// block) and loads it. The data dir is a writable temp dir so db.New succeeds.
 func writeTestConfig(t *testing.T, extra string) *config.Config {
 	t.Helper()
 	dataDir := filepath.ToSlash(t.TempDir())
 	body := `{
-	  "platform": "feishu",
 	  "default_lang": "en",
 	  "data_dir": "` + dataDir + `",
-	  "mail_domain": "example.com",
-	  "app_id": "a",
-	  "app_secret": "b"` + extra + `
+	  "mail_domain": "greet.example.com",
+	  "apps": [
+	    {
+	      "id": "` + testAppA + `",
+	      "platform": "` + config.PlatformFeishu + `",
+	      "mail_domain": "a.example.com",
+	      "app_id": "lark-app-a",
+	      "app_secret": "secret-a"
+	    },
+	    {
+	      "id": "` + testAppB + `",
+	      "platform": "` + config.PlatformLark + `",
+	      "mail_domain": "b.example.com",
+	      "app_id": "lark-app-b",
+	      "app_secret": "secret-b"
+	    }
+	  ]` + extra + `
 	}`
 	p := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
@@ -75,11 +99,22 @@ func writeTestConfig(t *testing.T, extra string) *config.Config {
 	return cfg
 }
 
-// buildStack wires the real db / io / bot exactly as main's startup does, up to
-// (but not including) bot.Start. It registers cleanups that stop the bot's dedup
-// janitor and close the DB (both idempotent) so a test that fails early does not
-// leak resources.
-func buildStack(t *testing.T, cfg *config.Config) (*db.DB, *appio.IO, *lark.Bot) {
+// buildStack wires the real db / io / lark layers exactly as main's startup steps
+// ②, ③ and ⑥–⑨ do, and stops right before mgr.StartAll — so no WebSocket is ever
+// dialed: db.New -> Migrate -> ONE App_Registry shared with the IO ->
+// SetContexts -> Init -> StartupGate (CLOSED) -> NewManager ->
+// SetBroadcastFinalizer -> register EVERY App's runtime.
+//
+// sender, when non-nil, replaces every App's own Sender in the runtimes BEFORE
+// they are registered. That is the multi-App successor of the old
+// core.SetSender: the registry stays the single Sender resolution point, so a
+// broadcast worker still resolves its Sender exactly the way it does in
+// production (requirements 8.3, 10.5).
+//
+// It registers cleanups that tear the Bot layer down and close the DB (both
+// idempotent) so a test that fails early does not leak the Manager's dedup
+// janitor, its error forwarders, or the DB pool.
+func buildStack(t *testing.T, cfg *config.Config, sender appio.Sender) (*db.DB, *appio.IO, *lark.Manager) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -87,28 +122,58 @@ func buildStack(t *testing.T, cfg *config.Config) (*db.DB, *appio.IO, *lark.Bot)
 	if err != nil {
 		t.Fatalf("db.New: %v", err)
 	}
-	core := appio.New(cfg, database)
+	// db.New only opens the pool and sets WAL; the schema is the migrator's job
+	// (startup step ③), and io.Init below reads domain_user, so it must run here.
+	if _, err := db.NewMigrator(database).Migrate(ctx); err != nil {
+		_ = database.Close()
+		t.Fatalf("migrate: %v", err)
+	}
+
+	// ⑥ The App_Registry is created here and handed to the IO, so main's side and
+	// the core share ONE instance — the same one the registration loop fills.
+	reg := appio.NewAppRegistry()
+	core := appio.NewWithRegistry(cfg, database, reg)
 	core.SetContexts(ctx)
 	if err := core.Init(ctx); err != nil {
+		_ = database.Close()
 		t.Fatalf("io.Init: %v", err)
 	}
-	bot := lark.New(ctx, cfg, core)
-	core.SetSender(bot.Sender())
+
+	// ⑦ + ⑧ process-level Startup_Gate (closed) and the Bot_Manager, which dials
+	// nothing.
+	gate := lark.NewStartupGate()
+	mgr, err := lark.NewManager(ctx, cfg, core, gate)
+	if err != nil {
+		_ = database.Close()
+		t.Fatalf("lark.NewManager: %v", err)
+	}
+	core.SetBroadcastFinalizer(mgr)
+
+	// ⑨ Register EVERY App's runtime before anything could receive.
+	for _, rt := range mgr.Runtimes(uploadHTTPTimeout) {
+		if sender != nil {
+			rt.Sender = sender
+		}
+		if err := reg.Register(rt); err != nil {
+			t.Fatalf("register app runtime %q: %v", rt.App.ID, err)
+		}
+	}
 
 	t.Cleanup(func() {
-		bot.Close()
+		stopBotLayer(mgr)
 		_ = database.Close()
 	})
-	return database, core, bot
+	return database, core, mgr
 }
 
 // TestSMTPBindFailureRollbackContract mirrors main.run()'s SMTP-bind-failure
-// branch: when smtp.Listen fails after the bot is already running, the process
-// rolls back through the SAME graceful ordering — the shared stopBot contract
-// (StopReceiving + WaitEventsZero + Close), then StopBroadcasts, then db.Close —
-// and returns a non-zero exit WITHOUT log.Fatal (requirements 2.5, 2.14, 15.5).
-// It occupies a port so the bind genuinely fails, then runs that exact rollback
-// and asserts every step completes promptly and the DB ends closed.
+// branch: when smtp.Listen fails after every App's Bot already exists, the
+// process rolls back through the SAME graceful ordering — the shared
+// stopBotLayer contract (StopReceivingAll + WaitEventsZeroAll + Close), then
+// StopBroadcasts, then db.Close — and returns a non-zero exit WITHOUT log.Fatal
+// (requirements 2.5, 2.14, 15.5). It occupies a port so the bind genuinely
+// fails, then runs that exact rollback and asserts every step completes promptly
+// and the DB ends closed.
 func TestSMTPBindFailureRollbackContract(t *testing.T) {
 	// Occupy a port so a subsequent bind to it fails.
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
@@ -118,20 +183,22 @@ func TestSMTPBindFailureRollbackContract(t *testing.T) {
 	defer occupied.Close()
 	port := occupied.Addr().(*net.TCPAddr).Port
 
-	cfg := writeTestConfig(t, fmt.Sprintf(`, "mailin": {"host": "127.0.0.1", "port": %d}`, port))
-	database, core, bot := buildStack(t, cfg)
+	cfg := writeTestConfig(t, fmt.Sprintf(`,
+	  "mailin": {"host": "127.0.0.1", "port": %d}`, port))
+	database, core, mgr := buildStack(t, cfg, nil)
 
 	smtpSrv := smtp.New(cfg)
 	if lerr := smtpSrv.Listen(); lerr == nil {
 		t.Fatal("smtp.Listen on an occupied port returned nil, want a bind error")
 	}
 
-	// Exactly main's bind-failure rollback (never log.Fatal): the shared stopBot
-	// contract, then broadcasts, then the DB. Run it under a timeout so a hang
-	// (e.g. a missing/incorrect StopReceiving contract) fails loudly.
+	// Exactly main's bind-failure rollback (never log.Fatal): the shared
+	// stopBotLayer contract over ALL Apps, then broadcasts, then the DB. Run it
+	// under a timeout so a hang (e.g. a missing/incorrect StopReceivingAll
+	// contract, or a counter awaited before every App stopped) fails loudly.
 	done := make(chan struct{})
 	go func() {
-		stopBot(bot)
+		stopBotLayer(mgr)
 		_ = core.StopBroadcasts()
 		_ = database.Close()
 		close(done)
@@ -142,8 +209,9 @@ func TestSMTPBindFailureRollbackContract(t *testing.T) {
 		t.Fatal("bind-failure rollback did not complete within timeout")
 	}
 
-	// The DB must be closed after the rollback.
-	if _, err := database.SelectAllUniqueLarkIDs(context.Background()); err == nil {
+	// The DB must be closed after the rollback — checked through an App-scoped
+	// query, since every read is keyed by App_ID now.
+	if _, err := database.SelectAllUniqueLarkIDs(context.Background(), testAppA); err == nil {
 		t.Fatal("database is still open after the bind-failure rollback; want closed")
 	}
 }
@@ -156,13 +224,13 @@ func TestSMTPBindFailureRollbackContract(t *testing.T) {
 // released, after which it completes and leaves the DB closed.
 func TestGracefulShutdownClosesDBLastAfterBroadcastDrain(t *testing.T) {
 	cfg := writeTestConfig(t, "")
-	database, core, bot := buildStack(t, cfg)
-
 	sender := &blockingSender{entered: make(chan struct{}), release: make(chan struct{})}
-	core.SetSender(sender)
+	// Every App's registered Sender is the blocking one, so the broadcast below
+	// resolves it out of the registry the same way production does.
+	database, core, mgr := buildStack(t, cfg, sender)
 
-	// Seed one recipient so the worker reaches SendText and parks there.
-	if err := database.InsertDomain(context.Background(), "d0.example.com", "ou_0"); err != nil {
+	// Seed one recipient OF app-a so its worker reaches SendText and parks there.
+	if err := database.InsertDomain(context.Background(), "d0.example.com", testAppA, "ou_0"); err != nil {
 		t.Fatalf("seed recipient: %v", err)
 	}
 
@@ -171,7 +239,7 @@ func TestGracefulShutdownClosesDBLastAfterBroadcastDrain(t *testing.T) {
 	// once), keeping the test focused on the broadcast-drain -> DB-close ordering.
 	smtpSrv := smtp.New(cfg)
 
-	if _, err := core.StartBroadcast("req-shutdown", "hello"); err != nil {
+	if _, err := core.StartBroadcast(testAppA, "req-shutdown", "hello"); err != nil {
 		t.Fatalf("StartBroadcast: %v", err)
 	}
 	// Wait until the worker is parked inside SendText (deterministic barrier).
@@ -183,7 +251,7 @@ func TestGracefulShutdownClosesDBLastAfterBroadcastDrain(t *testing.T) {
 
 	shutdownDone := make(chan struct{})
 	go func() {
-		gracefulShutdown(bot, smtpSrv, core, database)
+		gracefulShutdown(mgr, smtpSrv, core, database)
 		close(shutdownDone)
 	}()
 
@@ -205,7 +273,7 @@ func TestGracefulShutdownClosesDBLastAfterBroadcastDrain(t *testing.T) {
 	}
 
 	// The DB must be closed after gracefulShutdown returns.
-	if _, err := database.SelectAllUniqueLarkIDs(context.Background()); err == nil {
+	if _, err := database.SelectAllUniqueLarkIDs(context.Background(), testAppA); err == nil {
 		t.Fatal("database is still open after gracefulShutdown; want closed last")
 	}
 }
