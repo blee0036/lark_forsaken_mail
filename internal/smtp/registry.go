@@ -3,6 +3,26 @@ package smtp
 import (
 	"net"
 	"sync"
+	"time"
+)
+
+// busyReply is the greeting a connection over a cap receives instead of
+// go-smtp's 220: a retryable 421 (RFC 5321 §3.8), so a legitimate MTA simply
+// queues the message and tries again later.
+const busyReply = "421 4.7.0 Too many connections, try again later\r\n"
+
+// busyWriteTimeout bounds the 421 write. The socket is fresh, so its send
+// buffer is empty and the write never really blocks; the deadline only makes
+// that guarantee explicit, so a rejection can never stall the accept loop.
+const busyWriteTimeout = time.Second
+
+// admitResult is the outcome of connRegistry.admit.
+type admitResult int
+
+const (
+	admitOK        admitResult = iota // registered; hand the connection to go-smtp
+	admitClosed                       // admission closed: shutting down
+	admitOverLimit                    // a connection cap is reached: answer 421
 )
 
 // connRegistry tracks every accepted underlying connection so shutdown can wait
@@ -10,15 +30,49 @@ import (
 // hard-close the raw sockets. It carries an independent admission gate that is
 // closed on all shutdown paths before go-smtp's own Shutdown runs, eliminating
 // the late-Add race described in requirement 2.12.
+//
+// It also enforces the concurrent connection caps: maxTotal over all
+// connections and maxPerIP per remote IP address. A cap of 0 means unlimited,
+// which is what newConnRegistry gives; the Server sets both from config.
 type connRegistry struct {
 	mu     sync.Mutex
 	closed bool
-	conns  map[net.Conn]struct{}
+	conns  map[net.Conn]string // connection -> remote IP key
+	perIP  map[string]int
 	wg     sync.WaitGroup
+
+	maxTotal int
+	maxPerIP int
 }
 
 func newConnRegistry() *connRegistry {
-	return &connRegistry{conns: make(map[net.Conn]struct{})}
+	return &connRegistry{conns: make(map[net.Conn]string), perIP: make(map[string]int)}
+}
+
+// newLimitedConnRegistry returns a registry enforcing the given caps (0 =
+// unlimited).
+func newLimitedConnRegistry(maxTotal, maxPerIP int) *connRegistry {
+	r := newConnRegistry()
+	r.maxTotal = maxTotal
+	r.maxPerIP = maxPerIP
+	return r
+}
+
+// remoteIPKey returns the key a connection's per-IP count is kept under: the
+// remote IP without its port. A non-IP address (net.Pipe in tests) falls back
+// to its string form, so every connection always has a key.
+func remoteIPKey(c net.Conn) string {
+	addr := c.RemoteAddr()
+	if addr == nil {
+		return ""
+	}
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		return tcp.IP.String()
+	}
+	if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+		return host
+	}
+	return addr.String()
 }
 
 // closeAdmission marks the registry closed so no further connections are
@@ -31,19 +85,34 @@ func (r *connRegistry) closeAdmission() {
 }
 
 // add registers c and increments the wait group. It returns false if admission
-// is closed, in which case the caller must close the raw connection and refuse
-// to hand it to go-smtp. Add and the closed check happen under the same lock so
-// there is no window where a connection is admitted after closeAdmission
-// returns.
+// is closed or a cap is reached, in which case the caller must close the raw
+// connection and refuse to hand it to go-smtp.
 func (r *connRegistry) add(c net.Conn) bool {
+	return r.admit(c) == admitOK
+}
+
+// admit registers c unless admission is closed or a connection cap is reached.
+// The closed check, the cap checks and the registration happen under the same
+// lock, so there is no window where a connection is admitted after
+// closeAdmission returns, and two concurrent accepts can never both take the
+// last slot.
+func (r *connRegistry) admit(c net.Conn) admitResult {
+	key := remoteIPKey(c)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return false
+		return admitClosed
 	}
-	r.conns[c] = struct{}{}
+	if r.maxTotal > 0 && len(r.conns) >= r.maxTotal {
+		return admitOverLimit
+	}
+	if r.maxPerIP > 0 && r.perIP[key] >= r.maxPerIP {
+		return admitOverLimit
+	}
+	r.conns[c] = key
+	r.perIP[key]++
 	r.wg.Add(1)
-	return true
+	return admitOK
 }
 
 // remove deregisters c and decrements the wait group. It is a no-op if c is not
@@ -51,8 +120,13 @@ func (r *connRegistry) add(c net.Conn) bool {
 // go-smtp connection goroutine calling trackedConn.Close) never double-counts.
 func (r *connRegistry) remove(c net.Conn) {
 	r.mu.Lock()
-	if _, ok := r.conns[c]; ok {
+	if key, ok := r.conns[c]; ok {
 		delete(r.conns, c)
+		if r.perIP[key] <= 1 {
+			delete(r.perIP, key)
+		} else {
+			r.perIP[key]--
+		}
 		r.wg.Done()
 	}
 	r.mu.Unlock()
@@ -87,21 +161,36 @@ func (r *connRegistry) waitZero() {
 // with the registry. When admission is closed it rejects late connections by
 // closing the raw socket and returning net.ErrClosed, which go-smtp treats as a
 // listener-closed signal rather than a connection to serve (requirement 2.12).
+// A connection over a cap is answered with busyReply, closed, and never handed
+// to go-smtp; Accept then keeps waiting for the next connection.
 type trackingListener struct {
 	net.Listener
 	reg *connRegistry
 }
 
 func (l *trackingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		switch l.reg.admit(c) {
+		case admitOK:
+			return &trackedConn{Conn: c, reg: l.reg}, nil
+		case admitClosed:
+			_ = c.Close()
+			return nil, net.ErrClosed
+		default:
+			rejectBusy(c)
+		}
 	}
-	if !l.reg.add(c) {
-		_ = c.Close()
-		return nil, net.ErrClosed
-	}
-	return &trackedConn{Conn: c, reg: l.reg}, nil
+}
+
+// rejectBusy answers an over-cap connection with busyReply and closes it.
+func rejectBusy(c net.Conn) {
+	_ = c.SetWriteDeadline(time.Now().Add(busyWriteTimeout))
+	_, _ = c.Write([]byte(busyReply))
+	_ = c.Close()
 }
 
 // trackedConn is the connection handed to go-smtp. Its Close deregisters the

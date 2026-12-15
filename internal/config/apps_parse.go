@@ -113,6 +113,8 @@ var globalOnlyKeys = []string{
 	"smtp_read_timeout_seconds",
 	"smtp_write_timeout_seconds",
 	"max_recipients",
+	"max_connections",
+	"max_connections_per_ip",
 }
 
 // errNoApps is requirement 2.8/13.1's "at least one App" rejection. Requirement

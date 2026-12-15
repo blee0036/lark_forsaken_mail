@@ -346,6 +346,30 @@ type Bot struct {
 // App_ID is malformed, because such a construction failure must abort startup
 // for the WHOLE process before any App's WebSocket opens, with the offending
 // App_ID named in the error (requirement 9.12).
+// HTTP timeouts of an App's Lark API clients. The SDK's default client has NO
+// timeout (it falls back to http.DefaultClient), so without these a stalled
+// connection to the open platform would pin a broadcast worker or a delivery
+// until shutdown.
+const (
+	// apiReqTimeout bounds every ordinary API call: text and card messages,
+	// card updates and the tenant_access_token fetch.
+	apiReqTimeout = 10 * time.Second
+	// fileUploadTimeout bounds one attachment upload (im/v1/files, up to about
+	// 30 MB), which cannot be expected to finish within apiReqTimeout. It
+	// matches the per-recipient delivery budget, which bounds it anyway.
+	fileUploadTimeout = 2 * time.Minute
+)
+
+// newAppClients builds an App's two HTTP API clients, identical but for their
+// timeouts: api for every ordinary call, file for attachment uploads only.
+func newAppClients(larkAppID, appSecret, baseURL string, apiTimeout, fileTimeout time.Duration) (api, file *larksdk.Client) {
+	api = larksdk.NewClient(larkAppID, appSecret,
+		larksdk.WithOpenBaseUrl(baseURL), larksdk.WithReqTimeout(apiTimeout))
+	file = larksdk.NewClient(larkAppID, appSecret,
+		larksdk.WithOpenBaseUrl(baseURL), larksdk.WithReqTimeout(fileTimeout))
+	return api, file
+}
+
 func newBot(appCtx context.Context, cfg *config.Config, app config.App, core *appio.IO, gate *StartupGate, shared sharedDeps) (*Bot, error) {
 	if !config.ValidAppID(app.ID) {
 		return nil, fmt.Errorf("lark: invalid app id %q: %w", app.ID, ErrMissingDeps)
@@ -354,9 +378,10 @@ func newBot(appCtx context.Context, cfg *config.Config, app config.App, core *ap
 		return nil, fmt.Errorf("lark: app %s: %w", app.ID, ErrMissingDeps)
 	}
 
-	// Per-App API client: this App's credentials and this App's platform base URL
-	// (requirements 1.13, 9.1). Nothing here is reused from another App.
-	apiClient := larksdk.NewClient(app.LarkAppID, app.AppSecret.Reveal(), larksdk.WithOpenBaseUrl(app.APIBaseURL()))
+	// Per-App API clients: this App's credentials and this App's platform base
+	// URL (requirements 1.13, 9.1). Nothing here is reused from another App.
+	apiClient, fileClient := newAppClients(app.LarkAppID, app.AppSecret.Reveal(), app.APIBaseURL(),
+		apiReqTimeout, fileUploadTimeout)
 	wsCtx, wsCancel := context.WithCancel(appCtx)
 
 	b := &Bot{
@@ -365,7 +390,7 @@ func newBot(appCtx context.Context, cfg *config.Config, app config.App, core *ap
 		gate:           gate,
 		io:             core,
 		apiClient:      apiClient,
-		sender:         NewLarkSender(apiClient),
+		sender:         NewLarkSenderWithFileClient(apiClient, fileClient),
 		wsCtx:          wsCtx,
 		wsCancel:       wsCancel,
 		readyCh:        make(chan struct{}),

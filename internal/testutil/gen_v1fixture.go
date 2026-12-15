@@ -144,8 +144,10 @@ type V1DomainUser struct {
 type V1DefaultDomain struct {
 	LarkID string
 	Domain string
-	// Orphan marks a row whose Domain is absent from V1Fixture.DomainUser, i.e.
-	// exactly the rows requirement 5.17 tells the migration to drop.
+	// Orphan marks a row whose (Domain, LarkID) has no matching
+	// V1Fixture.DomainUser row (the domain is absent, or owned by another
+	// lark_id), i.e. exactly the rows requirement 5.17 tells the migration to
+	// drop.
 	Orphan bool
 }
 

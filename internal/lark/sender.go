@@ -25,8 +25,12 @@ import (
 // inject one built with a fake http transport (lark.WithHttpClient) to assert
 // request shape without real network calls (task 18.9 owns the comprehensive
 // fake-HTTP tests; requirement 15.4).
+//
+// File uploads may use a second client (NewLarkSenderWithFileClient) with a
+// longer timeout than the one bounding ordinary API calls.
 type LarkSender struct {
-	client *larksdk.Client
+	client     *larksdk.Client
+	fileClient *larksdk.Client
 }
 
 // Compile-time assertion that *LarkSender satisfies the io.Sender contract
@@ -38,7 +42,13 @@ var _ appio.Sender = (*LarkSender)(nil)
 // credentials / token cache are shared across all sends, and so tests can supply
 // a client backed by a fake http.Client via lark.WithHttpClient.
 func NewLarkSender(client *larksdk.Client) *LarkSender {
-	return &LarkSender{client: client}
+	return &LarkSender{client: client, fileClient: client}
+}
+
+// NewLarkSenderWithFileClient is NewLarkSender with a separate client for file
+// uploads, so an attachment upload can be given more time than a message send.
+func NewLarkSenderWithFileClient(client, fileClient *larksdk.Client) *LarkSender {
+	return &LarkSender{client: client, fileClient: fileClient}
 }
 
 // textMessageContent is the message content for msg_type=text: {"text":"..."}.
@@ -130,7 +140,7 @@ func (s *LarkSender) uploadFile(ctx context.Context, name string, content []byte
 			Build()).
 		Build()
 
-	resp, err := s.client.Im.File.Create(ctx, req)
+	resp, err := s.fileClient.Im.File.Create(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("lark: upload file %q: %w", name, err)
 	}

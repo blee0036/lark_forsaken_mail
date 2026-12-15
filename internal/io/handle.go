@@ -201,17 +201,9 @@ func (o *IO) groupByUserKey(rcpts []string) []userGroup {
 	seen := make(map[Owner]map[string]struct{}) // owner -> set of addrs added
 
 	for i, rcpt := range rcpts {
-		addr, err := normalize.Email(rcpt)
-		if err != nil {
-			continue // unparseable recipient — cannot route (requirement 8.4)
-		}
-		domain := domainOf(addr)
-		if domain == "" {
-			continue // no domain part (requirement 8.4)
-		}
-		owner, ok := o.lookupDomainOwner(domain)
+		addr, owner, ok := o.routeRecipient(rcpt)
 		if !ok {
-			continue // domain not bound to anyone — silent skip (requirement 8.4)
+			continue // unroutable recipient — silent skip (requirement 8.4)
 		}
 		idx, exists := pos[owner]
 		if !exists {
@@ -238,6 +230,37 @@ func (o *IO) groupByUserKey(rcpts []string) []userGroup {
 		return groups[a].firstHit < groups[b].firstHit
 	})
 	return groups
+}
+
+// routeRecipient resolves one envelope recipient to its normalized address and
+// the User_Key bound to its domain. ok is false when the recipient cannot be
+// normalized, has no domain part, or its domain is bound to nobody — the three
+// cases requirement 8.4 skips silently. Orphaned bindings resolve like any
+// other (requirement 4.9).
+func (o *IO) routeRecipient(rcpt string) (addr string, owner Owner, ok bool) {
+	addr, err := normalize.Email(rcpt)
+	if err != nil {
+		return "", Owner{}, false
+	}
+	domain := domainOf(addr)
+	if domain == "" {
+		return "", Owner{}, false
+	}
+	owner, ok = o.lookupDomainOwner(domain)
+	if !ok {
+		return "", Owner{}, false
+	}
+	return addr, owner, true
+}
+
+// AcceptsRecipient reports whether mail for rcpt can be routed: the SMTP
+// server's RCPT-time filter. It applies exactly the routing rule HandleMail
+// uses, so a recipient accepted here is one groupByUserKey would route at that
+// moment, and an unbound recipient is refused before any message data is read.
+// A domain owned by an Orphan_App_ID is accepted, as HandleMail reports it.
+func (o *IO) AcceptsRecipient(rcpt string) bool {
+	_, _, ok := o.routeRecipient(rcpt)
+	return ok
 }
 
 // lookupDomainOwner returns the User_Key (App_ID, open_id) bound to domain,

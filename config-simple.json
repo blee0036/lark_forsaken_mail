@@ -13,6 +13,8 @@
   "smtp_read_timeout_seconds": 60,
   "smtp_write_timeout_seconds": 60,
   "max_recipients": 100,
+  "max_connections": 100,
+  "max_connections_per_ip": 10,
   "apps": [
     {
       "id": "default",

@@ -51,6 +51,8 @@ func numFields() []numField {
 		{"max_attachment_bytes", 20 << 20, 67890, func(c *Config) int64 { return c.Limits.MaxAttachmentBytes }},
 		{"max_attachments", 20, 3, func(c *Config) int64 { return int64(c.Limits.MaxAttachments) }},
 		{"max_card_bytes", 30000, 4096, func(c *Config) int64 { return int64(c.Limits.MaxCardBytes) }},
+		{"max_connections", 100, 37, func(c *Config) int64 { return int64(c.Limits.MaxConnections) }},
+		{"max_connections_per_ip", 10, 4, func(c *Config) int64 { return int64(c.Limits.MaxConnectionsPerIP) }},
 	}
 }
 

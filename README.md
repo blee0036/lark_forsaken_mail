@@ -13,6 +13,22 @@
                          +-> SQLite（域名、屏蔽名单、用户设置，均带 app_id）
 ```
 
+## 目录
+
+- [功能](#功能)
+- [部署前准备](#部署前准备)（含版本要求）
+- [1. 创建机器人应用](#1-创建机器人应用)
+- [2. 配置 DNS](#2-配置-dns)
+- [3. 创建配置文件](#3-创建配置文件)
+- [4. 启动容器](#4-启动容器)
+- [5. 开始收信](#5-开始收信)
+- [配置参考](#配置参考)
+- [安全说明](#安全说明)
+- [升级流程](#升级流程)
+- [HTML 邮件在线查看（可选）](#html-邮件在线查看可选)
+- [常见问题](#常见问题)
+- [开发](#开发)
+
 ## 功能
 
 - 按收件域名把邮件路由给对应 App 的飞书 / Lark 用户
@@ -26,7 +42,7 @@
 - 每个 App 一条 WebSocket 长连接接收机器人事件，无需公网 Webhook
 - 可选接入 Cloudflare Worker，在浏览器中查看 HTML 邮件
 
-> 这是一个入站 SMTP 服务，没有 SMTP AUTH，也不提供外发中继。请只将需要接收邮件的域名 MX 指向它，并设置合理的邮件大小、收件人数和超时限制。
+> 这是一个入站 SMTP 服务，没有 SMTP AUTH，也不提供外发中继。只有已被绑定的域名才收信，其余收件地址在 `RCPT TO` 阶段即被拒绝。请只将需要接收邮件的域名 MX 指向它，并按需调整邮件大小、收件人数、连接数和超时限制，详见「[安全说明](#安全说明)」。
 
 ## 部署前准备
 
@@ -38,6 +54,16 @@
 - Docker
 
 部分云厂商默认封禁 `25` 端口。部署前先确认安全组、防火墙和云平台策略都允许入站 SMTP。
+
+### 版本要求
+
+| 组件 | 版本 | 用途 |
+| --- | --- | --- |
+| Docker | 20.10 或更高 | 运行镜像（推荐的部署方式） |
+| Go | 1.26 或更高，推荐 `1.27.5` | 仅从源码构建或运行测试时需要；CI 与镜像都用 `1.27.5` 构建 |
+| Node.js | 20 或更高 | 仅运行 Cloudflare Worker 的测试时需要 |
+
+镜像基于 `alpine:3.25`，提供 `linux/amd64` 与 `linux/arm64` 两种架构，进程以非 root 用户运行（见「[安全说明](#安全说明)」）。
 
 ## 1. 创建机器人应用
 
@@ -255,7 +281,7 @@ cp config-simple.json config.json
 
 - `default_lang` 可选 `zh` 或 `en`，是全局字段。
 - 不使用管理员广播时不要填写 `admin_open_id`，该 App 的广播能力随之不可用。
-- 不使用 HTML 在线查看时不要填写 `upload_url` 和 `upload_token`，两者必须同时设置。
+- 不使用 HTML 在线查看时不要填写 `upload_url` 和 `upload_token`，两者必须同时设置。`upload_token` 以 `Authorization: Bearer` 头发送，`upload_url` 请使用 `https://`。
 
 ## 4. 启动容器
 
@@ -265,6 +291,7 @@ mkdir -p data
 docker run -d \
   --name lark-forsaken-mail \
   --restart unless-stopped \
+  --stop-timeout 40 \
   -p 25:25 \
   -v "$(pwd)/config.json:/app/config.json:ro" \
   -v "$(pwd)/data:/data" \
@@ -273,7 +300,15 @@ docker run -d \
 
 容器内的配置路径是 `/app/config.json`，默认 `CMD` 为 `./bot -config /app/config.json`。新配置格式不改变这两者：仍然把自己的 `config.json` 挂载到 `/app/config.json` 即可，无需覆盖 `CMD`。镜像内置的 `DATA_DIR=/data` 同样不变。
 
+进程以非 root 用户 `app`（UID/GID `10001`）运行。镜像的入口脚本（`ENTRYPOINT`）以 root 启动后先把 `/data` 的属主改为 `10001`，再降权执行 `CMD`。因此：
+
+- 挂载的 `config.json` 必须对 UID `10001` 可读，例如 `chmod 644 config.json`；权限为 `600` 且属主不是 `10001` 时，启动会报 `permission denied`。
+- 宿主机上的 `data` 目录在首次启动后归 `10001` 所有，备份、恢复或删除其中的文件时需要 `sudo`。旧版镜像以 root 写下的数据目录会在启动时自动改好属主，无需手工处理。
+- 想用其它 UID 运行时加 `--user <uid>:<gid>`，此时入口脚本不做任何改动，需自行保证该用户能写 `data` 目录。
+
 生产环境建议把 `latest` 换成具体版本号。镜像支持 `linux/amd64` 和 `linux/arm64`。
+
+`--stop-timeout 40` 让 `docker stop` 最多等 40 秒再强制结束进程。服务收到停止信号后最多用 30 秒处理完进行中的会话和投递队列中的邮件，而 Docker 默认只等 10 秒。
 
 查看启动日志：
 
@@ -284,10 +319,12 @@ docker logs -f lark-forsaken-mail
 启动成功后会看到逐 App 一行的汇总（按 App_ID 升序），以及一行全局汇总：
 
 ```text
-app=default app_name="Feishu 主应用" platform=feishu lark_app_id=cli_xxx mail_domain=mx.example.com default_mail_domain=inbox.example.com admin_configured=true upload_configured=false
-app=lark-global app_name="Lark 国际版" platform=lark lark_app_id=cli_yyy mail_domain=mx-intl.example.com default_mail_domain=inbox-intl.example.com admin_configured=true upload_configured=false
+app ready: app=default app_name="Feishu 主应用" platform=feishu lark_app_id=cli_xxx mail_domain=mx.example.com default_mail_domain=inbox.example.com admin_configured=true upload_configured=false
+app ready: app=lark-global app_name="Lark 国际版" platform=lark lark_app_id=cli_yyy mail_domain=mx-intl.example.com default_mail_domain=inbox-intl.example.com admin_configured=true upload_configured=false
 startup complete: apps=2 platform_feishu=1 platform_lark=1 smtp=0.0.0.0:25 greet=mx.example.com greet_source=global
 ```
+
+（实际日志每行前面还有日期和时间。）
 
 日志行都带 `app=<App_ID>`。按 App 取日志时，要把 `app=<App_ID>` 当作一个完整字段来匹配。下例取 `lark-global` 的日志，换成别的 App 只需改掉其中的 App_ID：
 
@@ -337,7 +374,7 @@ PowerShell 版需要 PowerShell 7.2 或更高版本（`pwsh`）。Windows 自带
 
 ### 从源码运行
 
-需要 Go `1.25.0` 或兼容版本：
+需要 Go `1.26` 或更高版本（推荐 `1.27.5`，与 CI 和镜像一致）：
 
 ```bash
 cp config-simple.json config.json
@@ -354,7 +391,7 @@ go run ./cmd/bot -config config.json
 2. 或点击“我的域名”，绑定已经配置好 MX 的自有域名。
 3. 向该域名下的任意地址发送邮件，例如 `anything@quiet-river.inbox.example.com`。
 
-邮件路由只看 SMTP 信封中的 `RCPT TO`，不依赖邮件正文里的 `To` 头。群聊消息会被忽略，机器人管理操作只在私聊中生效。
+邮件路由只看 SMTP 信封中的 `RCPT TO`，不依赖邮件正文里的 `To` 头。收件域名没有被任何人绑定时，服务在 `RCPT TO` 阶段直接以 `550` 拒收，发件方会收到退信；绑定生效后立即开始收信，无需重启。群聊消息会被忽略，机器人管理操作只在私聊中生效。
 
 域名在**整库范围内全局唯一**：一个域名只能属于一个 (App, 用户)。已被任何人占用的域名（包括其它 App 的用户）无法再次绑定，回执只提示“已被占用”，不会泄露占用方是谁。用户身份是 `(App_ID, open_id)` 二元组，同一个 `open_id` 出现在两个 App 中就是两个互不相干的用户，各自的域名、屏蔽名单、语言偏好与广播权限完全隔离。
 
@@ -395,6 +432,8 @@ go run ./cmd/bot -config config.json
 | `smtp_read_timeout_seconds` | `60` | SMTP 读超时 |
 | `smtp_write_timeout_seconds` | `60` | SMTP 写超时 |
 | `max_recipients` | `100` | 单次 SMTP 会话的最大收件人数 |
+| `max_connections` | `100` | 同时保持的 SMTP 连接总数上限，超出时回复 `421` 并断开 |
+| `max_connections_per_ip` | `10` | 同一来源 IP 同时保持的 SMTP 连接数上限，超出时回复 `421` 并断开 |
 
 这些字段只能放在顶层。若把它们写进某个 `apps[]` 元素，该键会被忽略，并在启动日志中输出一条包含 App_ID 与被忽略字段名的告警。
 
@@ -412,12 +451,12 @@ go run ./cmd/bot -config config.json
 | `verification_token` | 空 | 长连接模式可留空 |
 | `encrypt_key` | 空 | 长连接模式可留空 |
 | `admin_open_id` | 空 | 该 App 可执行广播的用户 `open_id`，格式为 `ou_...`；留空则该 App 无广播能力 |
-| `upload_url` | 空 | 该 App 的 Cloudflare Worker 地址 |
+| `upload_url` | 空 | 该 App 的 Cloudflare Worker 地址，请使用 `https://` |
 | `upload_token` | 空 | Worker Bearer Token，必须与 `upload_url` 同时设置 |
 
 `apps` 元素数量为 1..64。清单之外的键会被忽略，不影响启动。
 
-配置加载顺序为：`data_dir` > 环境变量 `DATA_DIR` > 当前目录。Docker 镜像已经设置 `DATA_DIR=/data`。
+数据目录的取值优先级为：`data_dir` > 环境变量 `DATA_DIR` > 当前目录。Docker 镜像已经设置 `DATA_DIR=/data`。
 
 ### 旧格式字段对照与移除计划
 
@@ -463,7 +502,7 @@ App_ID（`apps[].id`）是**人工指定的字符串**，也是数据归属的**
 - 启动时扫描各表 `app_id` 的并集，为**每个** Orphan_App_ID 输出一条告警日志，内容包含该 App_ID 与它在 `domain_user` 中的行数，形如：
 
   ```text
-  app=old-team domain_rows=7 reason=app_not_configured
+  startup: WARNING: orphan app_id owns data but is not configured; its data is kept, never deleted and never reassigned: app=old-team domain_rows=7 reason=app_not_configured
   ```
 
 - **默认保留，不删除**：这些数据原样留在库里，不会被改归属到任何其它 App_ID。它们的域名仍占用全局唯一的 `domain` 主键，所以在清理之前，任何 App 的用户都无法绑定这些域名。
@@ -523,6 +562,30 @@ App_ID（`apps[].id`）是**人工指定的字符串**，也是数据归属的**
 - **不支持 App 的运行期热增删**：新增或移除 App 需要**重启进程**，配置不会热加载。
 - **不提供跨 App 的数据搬迁工具**：无法把某个用户的域名从一个 App_ID 搬到另一个 App_ID，只提供旧库到多 App 结构的一次性自动迁移。
 - **不引入公网 HTTP 事件回调**：事件接入始终是每 App 一条 WebSocket 长连接。
+
+## 安全说明
+
+**服务的定位**：只做入站收信。SMTP 端口没有 AUTH，也不转发任何邮件到外部，不会成为开放中继。
+
+**入站限制**：
+
+- 收件人在 `RCPT TO` 阶段就按路由表检查：域名没有被任何人绑定的地址返回 `550 5.1.1`，不记录日志；一封邮件的全部收件人都被拒绝时，对方无法进入 `DATA`，服务不会读入任何邮件内容。被 Orphan_App_ID 占用的域名在 `RCPT TO` 阶段仍会被接受，但邮件不会投递给任何人，只在日志中留下一条带 `reason=app_not_configured` 的告警（见「Orphan_App_ID」一节）。
+- 连接数受 `max_connections`（总数）与 `max_connections_per_ip`（单个来源 IP）限制，超出时立即回复 `421 4.7.0` 并断开，正常的发件服务器会稍后重试。
+- 单封邮件大小、附件大小与数量、收件人数、读写超时分别由 `max_message_bytes`、`max_attachment_bytes`、`max_attachments`、`max_recipients`、`smtp_read_timeout_seconds` / `smtp_write_timeout_seconds` 限制。
+- 服务不做 SPF / DKIM / DMARC 校验，也不做内容反垃圾。需要时请在前面加一层专门的邮件网关，或在防火墙上限制来源。
+
+**投递方式**：邮件解析完成并进入投递队列后，服务立即回复 `250`，再由后台投递到飞书 / Lark，不会因为开放平台响应慢而让对方超时重发。队列已满时回复 `451`，对方稍后重试，不会丢信。代价是没有落盘队列：进程崩溃或被强制结束时，已回复 `250` 但还在队列中的邮件（最多约 20 封）会丢失。正常停止时服务最多用 30 秒投递完队列中的邮件，所以启动命令带了 `--stop-timeout 40`（见「[4. 启动容器](#4-启动容器)」）。
+
+**开放平台调用**：每个 App 的 API 请求有 10 秒超时，附件上传为 2 分钟，开放平台不响应时不会无限期占住投递或广播。
+
+**数据与权限隔离**：
+
+- 域名在整库范围内全局唯一，一个域名只能属于一个 (App, 用户)。已被占用的域名无法再被任何人绑定，不会出现两个用户同时收到同一个域名邮件的情况。
+- 用户身份是 `(App_ID, open_id)`，每个 App 的数据、Lark 凭据、上传配置互不可见。广播只发给当前 App 的用户，并且只有该 App 的 `admin_open_id` 能发起。
+
+**凭据**：`app_secret`、`verification_token`、`encrypt_key`、`upload_token` 的值不会出现在任何日志中。`upload_token` 以 Bearer 头发送给 `upload_url`，请为 `upload_url` 使用 `https://`。
+
+**容器**：进程以非 root 用户 `app`（UID/GID `10001`）运行，只额外拥有绑定低端口所需的 `CAP_NET_BIND_SERVICE`（用于 `--network host` 等场景）。
 
 ## 升级流程
 
@@ -619,13 +682,40 @@ App_ID（`apps[].id`）是**人工指定的字符串**，也是数据归属的**
 
 数据库里有 Orphan_App_ID 数据。见上文「Orphan_App_ID」。
 
+**升级后容器起不来，日志出现 `migration rolled back`**
+
+数据库迁移失败并已整体回滚，库与升级前完全一致。日志行里的 `reason=`、`stage=` 和 `table=` 说明失败的原因、阶段和表，`err=` 是 SQLite 返回的错误。常见原因是数据目录不可写、磁盘已满，或数据库文件被手工改过。处理方法：先按日志排除原因后重启；如需回到旧版本，直接换回旧镜像启动即可，必要时用「[升级流程](#升级流程)」第 1 步的备份整体替换 `data` 目录。
+
+**发件方收到 `550`、`421` 或 `451`**
+
+- `550 5.1.1`：收件域名没有被任何用户绑定。先在机器人里绑定该域名，再让对方重发。
+- `421 4.7.0`：连接数超过 `max_connections` 或 `max_connections_per_ip`，对方会自动重试。正常流量也频繁出现时调大这两个值。
+- `451 4.3.2`：投递队列已满，或服务正在停止，对方会自动重试。
+
+**日志出现 `permission denied`**
+
+镜像以 UID `10001` 运行。打不开配置文件时，让挂载的 `config.json` 对它可读（`chmod 644 config.json` 或 `chown 10001:10001 config.json`）。打不开数据库时，确认数据目录所在的文件系统允许 `chown`，或者用 `--user` 指定一个能写该目录的用户。
+
 ## 开发
 
+需要 Go 1.26 或更高版本（推荐 `1.27.5`）。常用命令：
+
 ```bash
-go test ./...
-go vet ./...
 go build ./cmd/bot
+go vet ./...
+go test ./...
+# 竞态检测，需要 cgo 和 gcc
+CGO_ENABLED=1 go test -race ./...
+# 依赖漏洞扫描
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
+
+持续集成在 `.github/workflows/` 下：
+
+- `ci.yml`：推送到 `main` 或向 `main` 提交 PR 时运行 `go build`、`go vet` 和 `go test -race`。
+- `docker.yml`：推送 `v*` 标签（如 `v0.1.3`）时构建 `linux/amd64` 与 `linux/arm64` 镜像并推送到 `ghcr.io`，标签为版本号、`主版本.次版本` 和 `latest`。
+
+发布新版本：确认 CI 通过后打标签并推送，例如 `git tag v0.1.3 && git push origin v0.1.3`。
 
 Cloudflare Worker 测试：
 

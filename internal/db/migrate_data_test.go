@@ -374,7 +374,8 @@ func mdataCheckRowCount(f testutil.V1Fixture, table string, after int) string {
 // mdataCheckDropIsOwnershipFilter asserts the SET the migration discarded from
 // default_domain, judged against the MIGRATED domain_user rather than against the
 // generator's orphan flag: a fixture row survives if and only if the new
-// domain_user holds its domain, which is the condition requirement 5.17 states.
+// domain_user holds its domain FOR THE SAME lark_id, which is the condition the
+// composite foreign key of requirement 4.3 enforces (requirement 5.17).
 //
 // mdataExpectedRows reaches the same conclusion from the fixture's own domain
 // set; going through the migrated table here closes the remaining gap, since a
@@ -385,9 +386,9 @@ func mdataCheckRowCount(f testutil.V1Fixture, table string, after int) string {
 // dropped is the count the report attributes to default_domain, so the report's
 // arithmetic is tied to the same set.
 func mdataCheckDropIsOwnershipFilter(d *DB, f testutil.V1Fixture, dropped int) string {
-	owners, err := mdataDomainSet(d, "domain_user")
+	owners, err := mdataOwnerPairs(d)
 	if err != nil {
-		return mdataFail("read the migrated domain_user domains: %v", err)
+		return mdataFail("read the migrated domain_user owners: %v", err)
 	}
 	survivors, err := mdataDomainSet(d, "default_domain")
 	if err != nil {
@@ -396,32 +397,57 @@ func mdataCheckDropIsOwnershipFilter(d *DB, f testutil.V1Fixture, dropped int) s
 
 	wantDropped, wantKept := 0, 0
 	for _, row := range f.DefaultDomain {
-		if owners[row.Domain] {
+		if owners[mdataOwnerKey(row.Domain, row.LarkID)] {
 			wantKept++
 			if !survivors[row.Domain] {
-				return mdataFail("the default_domain row for %q was dropped although the migrated domain_user owns that domain: only rows whose domain has no owner may go (%s)",
-					row.Domain, mdataDescribe(f))
+				return mdataFail("the default_domain row for %q (lark_id %q) was dropped although the migrated domain_user gives that lark_id that domain: only rows without a matching owner may go (%s)",
+					row.Domain, row.LarkID, mdataDescribe(f))
 			}
 			continue
 		}
 		wantDropped++
 		if survivors[row.Domain] {
-			return mdataFail("the default_domain row for %q survived although the migrated domain_user has no such domain: those are exactly the rows requirement 5.17 discards (%s)",
-				row.Domain, mdataDescribe(f))
+			return mdataFail("the default_domain row for %q (lark_id %q) survived although the migrated domain_user has no such (domain, lark_id): those are exactly the rows requirement 5.17 discards (%s)",
+				row.Domain, row.LarkID, mdataDescribe(f))
 		}
 	}
 
 	if dropped != wantDropped {
-		return mdataFail("the report attributes %d dropped default_domain row(s) to the migration, but %d of the %d fixture row(s) have no owner in the migrated domain_user (%s)",
+		return mdataFail("the report attributes %d dropped default_domain row(s) to the migration, but %d of the %d fixture row(s) have no matching owner in the migrated domain_user (%s)",
 			dropped, wantDropped, len(f.DefaultDomain), mdataDescribe(f))
 	}
 	// A survivor whose domain is not one the fixture wrote would be a fabricated
 	// row: the loop above only accounts for fixture rows, so the count closes it.
 	if len(survivors) != wantKept {
-		return mdataFail("default_domain holds %d domain(s) after the migration, want the %d fixture row(s) whose domain the migrated domain_user owns (%s)",
+		return mdataFail("default_domain holds %d domain(s) after the migration, want the %d fixture row(s) whose (domain, lark_id) the migrated domain_user owns (%s)",
 			len(survivors), wantKept, mdataDescribe(f))
 	}
 	return ""
+}
+
+// mdataOwnerKey joins a domain and a lark_id into one map key. A NUL byte cannot
+// occur in either value, so distinct pairs never collide.
+func mdataOwnerKey(domain, larkID string) string { return domain + "\x00" + larkID }
+
+// mdataOwnerPairs returns the migrated domain_user's (domain, lark_id) pairs as
+// mdataOwnerKey keys. Every row carries the same Default_App_ID, so the pair is
+// the part of the composite foreign key a default_domain row can miss.
+func mdataOwnerPairs(d *DB) (map[string]bool, error) {
+	rows, err := d.db.Query(`SELECT domain, lark_id FROM domain_user`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	set := make(map[string]bool)
+	for rows.Next() {
+		var domain, larkID string
+		if err := rows.Scan(&domain, &larkID); err != nil {
+			return nil, err
+		}
+		set[mdataOwnerKey(domain, larkID)] = true
+	}
+	return set, rows.Err()
 }
 
 // mdataDomainSet returns the set of values in table's `domain` column. Both
@@ -586,6 +612,63 @@ func TestMigrateDataFixedFixtureExample(t *testing.T) {
 	}
 }
 
+// TestMigrateDataDropsDefaultOwnedByAnotherLarkID covers a v1 default_domain row
+// whose domain IS in domain_user but owned by a DIFFERENT lark_id. v1's foreign
+// key only checked the domain, so such a row could exist in a v1 database; the
+// v2 composite foreign key (domain, app_id, lark_id) rejects it. The migration
+// must drop it as an orphan, report it, and commit, instead of failing the M16
+// foreign key check and rolling back on every start.
+//
+// Validates: Requirements 4.3, 5.17
+func TestMigrateDataDropsDefaultOwnedByAnotherLarkID(t *testing.T) {
+	const shared = "shared.example.com"
+
+	f := testutil.V1Fixture{
+		DomainUser: []testutil.V1DomainUser{
+			{Domain: shared, LarkID: "ou_alice"},
+			{Domain: "bravo.example.com", LarkID: "ou_bob"},
+		},
+		DefaultDomain: []testutil.V1DefaultDomain{
+			// ou_bob's default names ou_alice's domain: valid under v1's
+			// domain-only foreign key, impossible under v2's composite one.
+			{LarkID: "ou_bob", Domain: shared, Orphan: true},
+			{LarkID: "ou_alice", Domain: "bravo.example.com", Orphan: true},
+		},
+	}
+
+	if byDomain, byFlag := mdataOrphansByDomain(f), f.DroppedDefaultDomains(); byDomain != 2 || byFlag != 2 {
+		t.Fatalf("fixture drift: %d orphan(s) by (domain, lark_id), %d by flag, want 2", byDomain, byFlag)
+	}
+
+	d := newTestDBUnmigrated(t)
+	testutil.ApplyV1Fixture(t, d.db, f)
+
+	logs := testutil.CaptureLogs(t)
+	report, err := NewMigrator(d).Migrate(context.Background())
+	entries := logs.Entries()
+	if err != nil {
+		t.Fatalf("Migrate: %v (a default_domain row owned by another lark_id must be dropped, not abort the migration)", err)
+	}
+	if got := mdataDefaultDomainDropped(report); got != 2 {
+		t.Errorf("report attributes %d dropped default_domain row(s), want 2", got)
+	}
+	if msg := mdataCheckDropIsOwnershipFilter(d, f, mdataDefaultDomainDropped(report)); msg != "" {
+		t.Error(msg)
+	}
+	if msg := mdataCheckDatabaseWide(t, d, f); msg != "" {
+		t.Error(msg)
+	}
+	if n := countRows(t, d, "default_domain"); n != 0 {
+		t.Errorf("default_domain has %d row(s) after the migration, want 0", n)
+	}
+	if n := countRows(t, d, "domain_user"); n != 2 {
+		t.Errorf("domain_user has %d row(s) after the migration, want both owners kept", n)
+	}
+	if _, fails := mdataCheckOrphanWarning(entries, 2, 0); len(fails) != 0 {
+		t.Errorf("orphan discard warning:\n%s", strings.Join(fails, "\n"))
+	}
+}
+
 // ---------------------------------------------------------------------------
 // The orphan-discard warning, both sides (bugfix 2.40)
 // ---------------------------------------------------------------------------
@@ -682,18 +765,18 @@ func mdataCheckOrphanWarning(entries []string, wantDropped, wantKept int) (evide
 	return "discard warning: " + line, fails
 }
 
-// mdataOrphansByDomain counts the default_domain rows of f whose domain is not
-// among f's domain_user domains — the injected orphans, derived from the data
-// rather than read off the Orphan flags, so a fixture whose flags disagree with
-// its rows is caught as drift before it can mislead an assertion.
+// mdataOrphansByDomain counts the default_domain rows of f whose (domain,
+// lark_id) is not among f's domain_user rows — the injected orphans, derived
+// from the data rather than read off the Orphan flags, so a fixture whose flags
+// disagree with its rows is caught as drift before it can mislead an assertion.
 func mdataOrphansByDomain(f testutil.V1Fixture) int {
 	owned := make(map[string]bool, len(f.DomainUser))
 	for _, row := range f.DomainUser {
-		owned[row.Domain] = true
+		owned[mdataOwnerKey(row.Domain, row.LarkID)] = true
 	}
 	n := 0
 	for _, row := range f.DefaultDomain {
-		if !owned[row.Domain] {
+		if !owned[mdataOwnerKey(row.Domain, row.LarkID)] {
 			n++
 		}
 	}
@@ -1092,10 +1175,10 @@ func mdataExpectedRows(f testutil.V1Fixture, table string) []string {
 	case "default_domain":
 		owned := make(map[string]bool, len(f.DomainUser))
 		for _, r := range f.DomainUser {
-			owned[r.Domain] = true
+			owned[mdataOwnerKey(r.Domain, r.LarkID)] = true
 		}
 		for _, r := range f.DefaultDomain {
-			if !owned[r.Domain] {
+			if !owned[mdataOwnerKey(r.Domain, r.LarkID)] {
 				continue
 			}
 			add(app, r.LarkID, r.Domain)

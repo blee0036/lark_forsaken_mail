@@ -349,7 +349,7 @@ func (m *Migrator) Migrate(ctx context.Context) (report MigrationReport, fatal e
 			}
 
 			if tm.Dropped > 0 {
-				log.Printf("db: WARNING: migration discarded %d orphan default_domain row(s) whose domain has no owner in domain_user; %d row(s) migrated",
+				log.Printf("db: WARNING: migration discarded %d orphan default_domain row(s) whose (domain, lark_id) has no matching owner in domain_user; %d row(s) migrated",
 					tm.Dropped, tm.After)
 			}
 			continue
@@ -557,10 +557,16 @@ func countTableRows(ctx context.Context, tx *sql.Tx, physicalName string) (int, 
 // defined in exactly one place (config.DefaultAppID).
 //
 // default_domain is the only statement with a WHERE clause: it drops rows whose
-// domain has no owner in the freshly copied domain_user__v2, because such a row
-// could not satisfy the composite foreign key of requirement 4.3. domain_user is
-// copied first (migrationTables order), so the filter sees the complete new
-// owner set (requirement 5.17).
+// (domain, lark_id) has no matching owner in the freshly copied domain_user__v2,
+// because such a row could not satisfy the composite foreign key of requirement
+// 4.3. The match must cover lark_id as well as domain: v1's foreign key only
+// constrained domain, so a v1 row could name a domain owned by a DIFFERENT
+// lark_id; filtering on domain alone would copy that row, fail the M16 foreign
+// key check and roll the migration back on every start. The filter therefore
+// matches the composite key exactly: the copied row's app_id (the bound
+// Default_App_ID, referenced twice as ?1 so the caller still binds one value),
+// its domain and its lark_id. domain_user is copied first (migrationTables
+// order), so the filter sees the complete new owner set (requirement 5.17).
 func copyStatement(table string) (string, error) {
 	switch table {
 	case "domain_user":
@@ -569,9 +575,10 @@ func copyStatement(table string) (string, error) {
 
 	case "default_domain":
 		return `INSERT INTO "default_domain__v2" (app_id, lark_id, domain)
-		        SELECT ?, o.lark_id, o.domain
+		        SELECT ?1, o.lark_id, o.domain
 		          FROM "default_domain" o
-		         WHERE EXISTS (SELECT 1 FROM "domain_user__v2" n WHERE n.domain = o.domain)`, nil
+		         WHERE EXISTS (SELECT 1 FROM "domain_user__v2" n
+		                        WHERE n.app_id = ?1 AND n.domain = o.domain AND n.lark_id = o.lark_id)`, nil
 
 	case "block_sender", "block_domain", "block_receiver":
 		return `INSERT INTO "` + migrationTableName(table) + `" (app_id, lark_id, target)

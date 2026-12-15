@@ -29,9 +29,11 @@
 //
 // Shutdown order (requirements 2.13, 9.9): (1) stop receiving on ALL Apps, then
 // wait for ALL Apps' event counters, then close the Bot layer, (2) drain SMTP
-// DATA + connection lifecycles (hard-close + cancel mail on timeout), (3) drain
-// broadcast workers, (4) close the database LAST. The DB is never closed until
-// the event, DATA, connection, and broadcast counts have all reached zero.
+// DATA + connection lifecycles (hard-close + cancel mail on timeout), then the
+// queue of accepted mails still being delivered (cancel + drop on timeout), (3)
+// drain broadcast workers, (4) close the database LAST. The DB is never closed
+// until the event, DATA, connection, delivery and broadcast counts have all
+// reached zero.
 package main
 
 import (
@@ -202,8 +204,11 @@ func run() error {
 	// The SMTP server is intentionally network-exposed on port 25 without SMTP
 	// AUTH: it accepts inbound mail routed to us by MX, so authentication does
 	// not apply to this role. Abuse is bounded by the read/write timeouts,
-	// MaxRecipients, and MaxMessageBytes configured in smtp.New.
+	// MaxRecipients, MaxMessageBytes and the connection caps configured in
+	// smtp.New, and by the recipient filter: a recipient whose domain nobody has
+	// bound is refused with 550 at RCPT time, before any message data is read.
 	smtpSrv := smtp.New(cfg)
+	smtpSrv.SetRecipientFilter(core.AcceptsRecipient)
 	if err := smtpSrv.Listen(); err != nil {
 		// A bind failure (e.g. :25 in use / unprivileged) rolls back through the
 		// SAME graceful ordering as a normal shutdown (requirements 9.6, 13.10).
@@ -442,7 +447,7 @@ func gracefulShutdown(mgr *lark.Manager, smtpSrv *smtp.Server, core *appio.IO, d
 	stopBotLayer(mgr)
 
 	// ② SMTP DATA + connection lifecycles drained (hard-close + CancelMail on
-	//    timeout).
+	//    timeout), then the delivery queue (CancelMail + drop on timeout).
 	drainSMTP(smtpSrv, core, smtpShutdownTimeout)
 
 	// ③ Broadcast workers drained; aggregated finalize errors are logged.
@@ -476,20 +481,41 @@ func stopBotLayer(mgr *lark.Manager) {
 // (CloseAdmission, which also flips shuttingDown so a resulting Serve exit is
 // treated as expected), wait up to timeout for in-flight sessions to finish
 // gracefully, and on timeout force-close the raw sockets (HardClose) and cancel
-// in-flight mail delivery (CancelMail). It returns only once BOTH the DATA
-// lifecycle and the connection lifecycle have drained to zero, so no SMTP
-// goroutine can touch the database after it returns.
+// in-flight mail delivery (CancelMail).
+//
+// Delivery runs after the 250, on the server's delivery workers, so the mails
+// already accepted are drained next, within what is left of the same timeout:
+// the queue is closed and the workers deliver what it holds. If the budget runs
+// out (or the session phase already cancelled mail delivery), the rest of the
+// queue is dropped, the deliveries in progress are cancelled, and one warning
+// names how many accepted mails were dropped.
+//
+// It returns only once the DATA lifecycle, the connection lifecycle AND the
+// delivery workers have all drained to zero, so no SMTP goroutine can touch the
+// database after it returns.
 func drainSMTP(smtpSrv *smtp.Server, core *appio.IO, timeout time.Duration) {
 	smtpSrv.CloseAdmission()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	cancelled := false
 	if err := smtpSrv.Shutdown(ctx); err != nil {
 		log.Printf("shutdown: smtp graceful shutdown did not finish within %s (%v); hard-closing connections", timeout, err)
 		smtpSrv.HardClose()
 		core.CancelMail()
+		cancelled = true
 	}
 
 	smtpSrv.WaitZero()
 	smtpSrv.WaitConnectionsZero()
+
+	// No DATA can enqueue any more: close the queue and let the workers finish.
+	smtpSrv.CloseDeliveries()
+	if cancelled || !smtpSrv.WaitDeliveries(ctx) {
+		smtpSrv.AbortDeliveries()
+		core.CancelMail()
+		smtpSrv.WaitDeliveries(context.Background())
+		log.Printf("shutdown: WARNING: smtp delivery queue did not drain within %s; cancelled in-flight delivery and dropped %d accepted mail(s)",
+			timeout, smtpSrv.DroppedDeliveries())
+	}
 }

@@ -116,6 +116,8 @@ var p19NumericGlobalKeys = []string{
 	"smtp_read_timeout_seconds",
 	"smtp_write_timeout_seconds",
 	"max_recipients",
+	"max_connections",
+	"max_connections_per_ip",
 }
 
 // p19SecretKeys are the keys whose value must never be printed, not even in a

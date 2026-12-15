@@ -79,6 +79,13 @@ TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t lark-smoke)"
 
 cleanup() {
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  # The image's entrypoint hands data/ to its unprivileged user (UID 10001), so
+  # the host user may not be allowed to delete what the bot wrote there: empty
+  # it from a throwaway root container first.
+  if [[ -d "${TMP_DIR}/data" ]]; then
+    docker run --rm --user 0 --entrypoint find -v "${TMP_DIR}/data:/data" "${IMAGE_TAG}" \
+      /data -mindepth 1 -delete >/dev/null 2>&1 || true
+  fi
   rm -rf "${TMP_DIR}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT

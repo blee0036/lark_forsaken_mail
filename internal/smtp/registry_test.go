@@ -462,3 +462,71 @@ func TestDataLifecycleConcurrentEnterLeaveClose(t *testing.T) {
 		t.Fatal("enter = true after closeAdmission and drain, want false")
 	}
 }
+
+// addrConn is a net.Conn with a chosen remote address, for the per-IP caps.
+type addrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c addrConn) RemoteAddr() net.Addr { return c.remote }
+
+func newAddrConn(t *testing.T, ip string, port int) addrConn {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	return addrConn{Conn: a, remote: &net.TCPAddr{IP: net.ParseIP(ip), Port: port}}
+}
+
+func TestRegistryConnectionCaps(t *testing.T) {
+	reg := newLimitedConnRegistry(3, 2)
+
+	a1 := newAddrConn(t, "192.0.2.1", 1001)
+	a2 := newAddrConn(t, "192.0.2.1", 1002)
+	a3 := newAddrConn(t, "192.0.2.1", 1003)
+	b1 := newAddrConn(t, "198.51.100.7", 2001)
+	c1 := newAddrConn(t, "203.0.113.9", 3001)
+
+	if got := reg.admit(a1); got != admitOK {
+		t.Fatalf("admit a1 = %v, want admitOK", got)
+	}
+	if got := reg.admit(a2); got != admitOK {
+		t.Fatalf("admit a2 = %v, want admitOK", got)
+	}
+	if got := reg.admit(a3); got != admitOverLimit {
+		t.Fatalf("admit a3 (third from one IP, per-IP cap 2) = %v, want admitOverLimit", got)
+	}
+	if got := reg.admit(b1); got != admitOK {
+		t.Fatalf("admit b1 (another IP) = %v, want admitOK", got)
+	}
+	if got := reg.admit(c1); got != admitOverLimit {
+		t.Fatalf("admit c1 (fourth overall, total cap 3) = %v, want admitOverLimit", got)
+	}
+
+	reg.remove(a1)
+	if got := reg.admit(a3); got != admitOK {
+		t.Fatalf("admit a3 after a1 left = %v, want admitOK", got)
+	}
+	reg.remove(b1)
+	reg.remove(b1) // double remove must not free a second slot
+	if got := reg.admit(c1); got != admitOK {
+		t.Fatalf("admit c1 after b1 left = %v, want admitOK", got)
+	}
+	if n := len(reg.perIP); n != 2 {
+		t.Errorf("perIP tracks %d IP(s), want 2 (b1's entry deleted at zero)", n)
+	}
+
+	reg.closeAdmission()
+	if got := reg.admit(b1); got != admitClosed {
+		t.Fatalf("admit after closeAdmission = %v, want admitClosed", got)
+	}
+}
+
+func TestRegistryZeroCapsAreUnlimited(t *testing.T) {
+	reg := newConnRegistry()
+	for i := 0; i < 50; i++ {
+		if got := reg.admit(newAddrConn(t, "192.0.2.1", 1000+i)); got != admitOK {
+			t.Fatalf("admit #%d with no caps = %v, want admitOK", i+1, got)
+		}
+	}
+}

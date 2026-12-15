@@ -8,8 +8,10 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	larksdk "github.com/larksuite/oapi-sdk-go/v3"
 )
@@ -304,4 +306,62 @@ func parseFileUpload(t *testing.T, req *http.Request, body []byte) (fileType, fi
 		_ = part.Close()
 	}
 	return fileType, fileName, content
+}
+
+// TestAppClientsApplyTimeouts drives the two clients newAppClients builds
+// against a real HTTP server: a stalled message send must fail once the API
+// timeout passes (the SDK's default client has none), while an upload slower
+// than that API timeout must still succeed on the file client.
+func TestAppClientsApplyTimeouts(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+			_, _ = io.WriteString(w, `{"code":0,"msg":"ok","tenant_access_token":"t-timeout-token","expire":7200}`)
+		case strings.HasSuffix(r.URL.Path, "/im/v1/messages"):
+			select { // stall until the client gives up (or the test ends)
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, `{"code":0,"msg":"ok","data":{"message_id":"om_1"}}`)
+		case strings.HasSuffix(r.URL.Path, "/im/v1/files"):
+			time.Sleep(300 * time.Millisecond) // slower than the API timeout below
+			_, _ = io.WriteString(w, `{"code":0,"msg":"ok","data":{"file_key":"file_ok"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	api, file := newAppClients("cli_timeout_test", "secret", srv.URL, 100*time.Millisecond, 5*time.Second)
+	s := NewLarkSenderWithFileClient(api, file)
+
+	start := time.Now()
+	if err := s.SendText(context.Background(), "ou_x", "hi"); err == nil {
+		t.Fatal("SendText against a stalled server returned nil, want a timeout error")
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("SendText gave up after %v, want about the 100ms API timeout", took)
+	}
+
+	key, err := s.uploadFile(context.Background(), "a.txt", []byte("x"))
+	if err != nil {
+		t.Fatalf("uploadFile slower than the API timeout failed: %v, want it to use the file client's longer timeout", err)
+	}
+	if key != "file_ok" {
+		t.Errorf("file_key = %q, want file_ok", key)
+	}
+}
+
+// TestNewLarkSenderUsesOneClientForFiles keeps NewLarkSender's contract: with
+// a single client, file uploads go through that same client.
+func TestNewLarkSenderUsesOneClientForFiles(t *testing.T) {
+	client := larksdk.NewClient("cli_one", "secret")
+	s := NewLarkSender(client)
+	if s.fileClient != client {
+		t.Fatal("NewLarkSender: fileClient is not the given client")
+	}
 }

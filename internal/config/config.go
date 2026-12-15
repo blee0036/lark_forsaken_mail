@@ -55,6 +55,12 @@ const (
 	defaultMaxAttachments          = 20
 	defaultMaxCardBytes            = 30000
 
+	// Concurrent inbound SMTP connection caps. A connection over either cap is
+	// answered with a retryable 421 and closed before go-smtp sees it, which
+	// bounds the goroutines and DATA buffers one peer (or all peers) can pin.
+	defaultMaxConnections      = 100
+	defaultMaxConnectionsPerIP = 10
+
 	defaultMaxMessageBytes    int64 = 25 << 20 // 25 MiB
 	defaultMaxAttachmentBytes int64 = 20 << 20 // 20 MiB
 )
@@ -86,6 +92,11 @@ type LimitsConfig struct {
 	SMTPReadTimeoutSeconds  int
 	SMTPWriteTimeoutSeconds int
 	MaxRecipients           int
+
+	// MaxConnections caps concurrent inbound SMTP connections process-wide;
+	// MaxConnectionsPerIP caps them per remote IP address.
+	MaxConnections      int
+	MaxConnectionsPerIP int
 }
 
 // Config is the fully parsed, validated process-level configuration. Everything
@@ -139,6 +150,8 @@ type fileConfig struct {
 	SMTPReadTimeoutSeconds  int `json:"smtp_read_timeout_seconds"`
 	SMTPWriteTimeoutSeconds int `json:"smtp_write_timeout_seconds"`
 	MaxRecipients           int `json:"max_recipients"`
+	MaxConnections          int `json:"max_connections"`
+	MaxConnectionsPerIP     int `json:"max_connections_per_ip"`
 
 	// ---- Global_Config values that double as the per-field fallback source
 	// for every App (requirements 3.2, 3.3). mail_domain additionally has a
@@ -329,6 +342,12 @@ func (c *Config) applyNumericDefaults(raw *fileConfig) error {
 	}
 	if c.Limits.MaxRecipients, err = applyDefault(raw.MaxRecipients, defaultMaxRecipients); err != nil {
 		return fmt.Errorf("max_recipients: %w", err)
+	}
+	if c.Limits.MaxConnections, err = applyDefault(raw.MaxConnections, defaultMaxConnections); err != nil {
+		return fmt.Errorf("max_connections: %w", err)
+	}
+	if c.Limits.MaxConnectionsPerIP, err = applyDefault(raw.MaxConnectionsPerIP, defaultMaxConnectionsPerIP); err != nil {
+		return fmt.Errorf("max_connections_per_ip: %w", err)
 	}
 	return nil
 }

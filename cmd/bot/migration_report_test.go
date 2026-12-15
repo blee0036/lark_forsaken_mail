@@ -163,7 +163,7 @@ func TestMrepSmokeScriptsRecognizeBothMigrationLines(t *testing.T) {
 	}
 	mustNotMatch := map[string]string{
 		"rollback":           "db: ERROR migration rolled back: reason=statement_failure stage=copy table=domain_user err=boom; Schema_Version kept at its pre-migration value",
-		"discard warning":    "db: WARNING: migration discarded 1 orphan default_domain row(s) whose domain has no owner in domain_user; 2 row(s) migrated",
+		"discard warning":    "db: WARNING: migration discarded 1 orphan default_domain row(s) whose (domain, lark_id) has no matching owner in domain_user; 2 row(s) migrated",
 		"pre-2.9 applied":    "migration applied: from=0 to=2 duration_ms=37 domain_user=12 default_domain=5(dropped=1)",
 		"pre-2.9 skipped":    "migration skipped: from=2 to=2 duration_ms=0",
 		"committed, no rows": "db: migration committed schema_version_from=0 schema_version_to=2 duration_ms=3",

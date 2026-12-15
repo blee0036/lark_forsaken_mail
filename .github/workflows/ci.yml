@@ -36,16 +36,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        # Pinned to match go.mod (`go 1.25.0`) and the Dockerfile
-        # (`FROM golang:1.25.0`). setup-go@v5 also enables the Go build and
-        # module cache by default (keyed on go.sum), so no separate cache
-        # step is needed.
-        uses: actions/setup-go@v5
+        # Pinned to the same toolchain as the Dockerfile (`FROM golang:1.27.5`).
+        # go.mod's `go 1.26.0` is only the minimum the dependencies require;
+        # CI and the image build with the newest patched release. setup-go
+        # enables the Go build and module cache by default; the explicit
+        # cache-dependency-path keeps the cache keyed on go.sum (setup-go
+        # v6.3+ otherwise keys on go.mod).
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.25.0'
+          go-version: '1.27.5'
+          cache-dependency-path: go.sum
 
       - name: Build
         run: go build ./...

@@ -204,6 +204,8 @@ var lsgProcessLevel = map[lsgKey]lsgEntry{
 		"the database is shared by every App"},
 	{"cmd/bot/main.go", "drainSMTP", "shutdown: smtp graceful shutdown did not finish within %s (%v); hard-closing connections"}: {1,
 		"the single SMTP listener serves every App"},
+	{"cmd/bot/main.go", "drainSMTP", "shutdown: WARNING: smtp delivery queue did not drain within %s; cancelled in-flight delivery and dropped %d accepted mail(s)"}: {1,
+		"the single SMTP delivery queue holds mails of every App"},
 	{"internal/config/config.go", "logDefaultDomainOverlaps",
 		"config: apps [%s] have related default_mail_domain values [%s]: identical or parent/child quick-start parents are accepted, because the global uniqueness constraint on allocated domains already rules out an ownership conflict"}: {1,
 		"one line about a relation between several Apps' default_mail_domain values, naming all of them"},
@@ -217,7 +219,7 @@ var lsgProcessLevel = map[lsgKey]lsgEntry{
 		"the shared database's pool"},
 	{"internal/db/migrate.go", "(*Migrator).Migrate", "db: WARNING: database Schema_Version is %d, newer than this build's target Schema_Version %d; skipping migration and leaving the database untouched"}: {1,
 		"the shared database's Schema_Version"},
-	{"internal/db/migrate.go", "(*Migrator).Migrate", "db: WARNING: migration discarded %d orphan default_domain row(s) whose domain has no owner in domain_user; %d row(s) migrated"}: {1,
+	{"internal/db/migrate.go", "(*Migrator).Migrate", "db: WARNING: migration discarded %d orphan default_domain row(s) whose (domain, lark_id) has no matching owner in domain_user; %d row(s) migrated"}: {1,
 		"a whole-table count of the migration, before any row has an App_ID (requirement 15.3(c))"},
 	{"internal/db/migrate.go", "(*Migrator).Migrate", "db: migration committed schema_version_from=%d schema_version_to=%d %s duration_ms=%d"}: {1,
 		"the migration summary (M19, invariant RI3) covers every table of the shared database"},
@@ -229,12 +231,14 @@ var lsgProcessLevel = map[lsgKey]lsgEntry{
 		"the dedup cache is shared by every App and does not know which App asked (its keys are opaque)"},
 	{"internal/io/registry.go", "(*AppRegistry).Register", "io: ERROR register app failed reason=nil_runtime"}: {1,
 		"a nil AppRuntime carries no App_ID at all, so requirement 14.1 does not apply (task 5.7)"},
+	{"internal/smtp/server.go", "deliverRecovered", "smtp: ERROR mail delivery panicked: %v"}: {1,
+		"a panic in the delivery handler: the worker does not know which App(s) the mail was being routed to"},
 	{"internal/smtp/parse.go", "logMailError", "log.Printf(format, args...)"}: {1,
 		"the rate-limited MIME parse error exit: the single SMTP listener parses a mail before it is routed to any App, so no App is known yet; its three callers (smtp: error reading mail part / inline part / attachment) write go-message's error, which can echo a sender's part header line, whole in one err=%q field (Finding F-154; TestParseMailErrorLinesQuoteTheGoMessageError)"},
 }
 
 // lsgMinSites and lsgMinAppContext keep the scan from passing on an empty or
-// half-blind enumeration. The module has 68 sites, 45 of them App-context.
+// half-blind enumeration. The module has 70 sites, 45 of them App-context.
 const (
 	lsgMinSites      = 60
 	lsgMinAppContext = 40

@@ -219,7 +219,7 @@ func TestDataCapturesEnvelopeAndFromFallback(t *testing.T) {
 		from: "envelope-from@x.com",
 		to:   []string{"a@example.com", "b@example.com"},
 	}
-	s.srv.handler = func(m *ParsedMail) { got <- m }
+	s.srv.startWorkers(func(m *ParsedMail) { got <- m })
 
 	// Message with no MIME From/To headers: envelope must be captured verbatim
 	// and the display From must fall back to the envelope sender.
@@ -242,7 +242,7 @@ func TestDataCapturesEnvelopeAndFromFallback(t *testing.T) {
 func TestDataEnvelopeRcptsIsolatedFromReset(t *testing.T) {
 	got := make(chan *ParsedMail, 1)
 	s := &session{srv: New(testCfg()), from: "f@x.com", to: []string{"a@example.com"}}
-	s.srv.handler = func(m *ParsedMail) { got <- m }
+	s.srv.startWorkers(func(m *ParsedMail) { got <- m })
 
 	if err := s.Data(strings.NewReader("Subject: hi\r\n\r\nbody\r\n")); err != nil {
 		t.Fatalf("Data: %v", err)
@@ -579,11 +579,12 @@ func TestRealTCPConnParkedBeforeDataDrainedByConnLifecycle(t *testing.T) {
 	<-serveDone
 }
 
-// TestRealTCPStuckDataHardCloseUnblocks exercises the shutdown escalation path:
-// a message stuck in the handler survives graceful Shutdown (which times out),
-// and only HardClose + cancelling the in-flight work lets both lifecycles drain
-// (requirements 2.11/2.12/2.13).
-func TestRealTCPStuckDataHardCloseUnblocks(t *testing.T) {
+// TestRealTCPSlowHandlerDoesNotHoldData pins asynchronous delivery: a handler
+// stuck on a slow Lark API no longer holds the DATA phase. The client gets its
+// 250 while the handler is still running, graceful Shutdown finishes because no
+// session is open any more, and only the delivery wait reflects the stuck
+// handler until it is released.
+func TestRealTCPSlowHandlerDoesNotHoldData(t *testing.T) {
 	handled := make(chan struct{})
 	release := make(chan struct{})
 	s := New(testCfg())
@@ -594,40 +595,57 @@ func TestRealTCPStuckDataHardCloseUnblocks(t *testing.T) {
 	go func() {
 		s.Serve(func(*ParsedMail) {
 			close(handled)
-			<-release // simulate slow HandleMail that honors mail-context cancel.
+			<-release // simulate a slow HandleMail.
 		})
 		close(serveDone)
 	}()
 	addr := s.Addr().String()
 
+	sent := make(chan error, 1)
 	go func() {
-		_ = dialAndSend(t, addr, "a@b.com", []string{"r@example.com"},
+		sent <- dialAndSend(t, addr, "a@b.com", []string{"r@example.com"},
 			"From: a@b.com\r\nTo: r@example.com\r\nSubject: s\r\n\r\nbody\r\n")
 	}()
 
 	select {
 	case <-handled:
 	case <-time.After(3 * time.Second):
-		t.Fatal("handler never reached; DATA not in flight")
+		t.Fatal("handler never reached")
+	}
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatalf("send while the handler is still running: %v, want 250", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the client did not get its 250 while the handler was running: delivery still holds DATA")
 	}
 
-	// Graceful shutdown must time out because DATA is stuck in the handler.
 	s.CloseAdmission()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := s.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Shutdown err = %v, want context.DeadlineExceeded", err)
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown err = %v, want nil: no session is open any more", err)
 	}
-
-	// Escalate: hard-close the socket and cancel the in-flight work.
-	s.HardClose()
-	close(release)
-
-	waitOrTimeout(t, 3*time.Second, func() {
+	waitOrTimeout(t, 2*time.Second, func() {
 		s.WaitZero()
 		s.WaitConnectionsZero()
 	})
 	<-serveDone
+
+	s.CloseDeliveries()
+	short, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelShort()
+	if s.WaitDeliveries(short) {
+		t.Fatal("WaitDeliveries reported the workers finished while the handler is still stuck")
+	}
+
+	close(release)
+	long, cancelLong := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelLong()
+	if !s.WaitDeliveries(long) {
+		t.Fatal("WaitDeliveries did not finish after the handler was released")
+	}
 }
 
 // TestDataEnvelopePreservesDuplicateRecipients verifies the SMTP layer captures
@@ -640,7 +658,7 @@ func TestRealTCPStuckDataHardCloseUnblocks(t *testing.T) {
 func TestDataEnvelopePreservesDuplicateRecipients(t *testing.T) {
 	got := make(chan *ParsedMail, 1)
 	s := &session{srv: New(testCfg())}
-	s.srv.handler = func(m *ParsedMail) { got <- m }
+	s.srv.startWorkers(func(m *ParsedMail) { got <- m })
 
 	// Two identical recipients plus a distinct one, in RCPT-command order.
 	for _, r := range []string{"dup@example.com", "dup@example.com", "other@example.com"} {
@@ -703,7 +721,7 @@ func (r *dataThenErrReader) Read(p []byte) (int, error) {
 func TestDataTailOverLimitReturns552NotDelivered(t *testing.T) {
 	var delivered int32
 	s := &session{srv: New(testCfg())}
-	s.srv.handler = func(*ParsedMail) { atomic.AddInt32(&delivered, 1) }
+	s.srv.startWorkers(func(*ParsedMail) { atomic.AddInt32(&delivered, 1) })
 
 	// A complete, parseable message; only the reader's tail error should matter.
 	body := []byte("From: a@b.com\r\nTo: r@example.com\r\nSubject: valid\r\n\r\nfully valid body content\r\n")
@@ -718,6 +736,9 @@ func TestDataTailOverLimitReturns552NotDelivered(t *testing.T) {
 	}
 	if se.Code != 552 {
 		t.Errorf("Data error code = %d, want 552 (not 250, not a wrapped 554)", se.Code)
+	}
+	if n := len(s.srv.queue); n != 0 {
+		t.Errorf("%d message(s) queued for delivery for an oversized message, want 0 (not delivered)", n)
 	}
 	if n := atomic.LoadInt32(&delivered); n != 0 {
 		t.Errorf("handler delivered %d messages for an oversized message, want 0 (not delivered)", n)
@@ -825,4 +846,294 @@ func TestRealTCPClientStallsMidDataHardCloseThenSafeToCloseDB(t *testing.T) {
 		t.Fatalf("shutdown Serve exit was reported as a runtime error: %v", err)
 	default:
 	}
+}
+
+// --- RCPT filter (unbound recipients rejected at RCPT time) ---
+
+func TestRcptFilterRejectsWith550AndKeepsAccepted(t *testing.T) {
+	srv := New(testCfg())
+	srv.SetRecipientFilter(func(rcpt string) bool { return strings.HasSuffix(rcpt, "@bound.example") })
+	s := &session{srv: srv}
+
+	if err := s.Rcpt("a@bound.example", nil); err != nil {
+		t.Fatalf("Rcpt(bound): %v, want accepted", err)
+	}
+	err := s.Rcpt("x@unbound.example", nil)
+	var se *gosmtp.SMTPError
+	if !errors.As(err, &se) {
+		t.Fatalf("Rcpt(unbound) error = %v (%T), want *gosmtp.SMTPError", err, err)
+	}
+	if se.Code != 550 || se.EnhancedCode != (gosmtp.EnhancedCode{5, 1, 1}) {
+		t.Errorf("Rcpt(unbound) = %d %v, want 550 5.1.1", se.Code, se.EnhancedCode)
+	}
+	if err := s.Rcpt("b@bound.example", nil); err != nil {
+		t.Fatalf("Rcpt(second bound): %v", err)
+	}
+	if len(s.to) != 2 || s.to[0] != "a@bound.example" || s.to[1] != "b@bound.example" {
+		t.Errorf("recorded recipients = %v, want only the two accepted ones", s.to)
+	}
+}
+
+func TestRcptWithoutFilterAcceptsEverything(t *testing.T) {
+	s := &session{srv: New(testCfg())}
+	if err := s.Rcpt("anyone@anywhere.example", nil); err != nil {
+		t.Fatalf("Rcpt without a filter: %v, want accepted", err)
+	}
+}
+
+// TestRealTCPRcptFilterRejectsBeforeData proves on the wire that a mail whose
+// every recipient is rejected never reaches DATA or the handler.
+func TestRealTCPRcptFilterRejectsBeforeData(t *testing.T) {
+	var calls int32
+	s := New(testCfg())
+	s.SetRecipientFilter(func(string) bool { return false })
+	if err := s.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		s.Serve(func(*ParsedMail) { atomic.AddInt32(&calls, 1) })
+		close(serveDone)
+	}()
+
+	c, err := netsmtp.Dial(s.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := c.Hello("localhost"); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	if err := c.Mail("a@b.com"); err != nil {
+		t.Fatalf("mail: %v", err)
+	}
+	err = c.Rcpt("nobody@unbound.example")
+	if err == nil || !strings.Contains(err.Error(), "550") {
+		t.Fatalf("RCPT to an unbound domain = %v, want a 550 rejection", err)
+	}
+	if _, err := c.Data(); err == nil {
+		t.Error("DATA after every recipient was rejected succeeded, want it refused")
+	}
+	_ = c.Quit()
+
+	s.CloseAdmission()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.Shutdown(ctx)
+	waitOrTimeout(t, 2*time.Second, s.WaitConnectionsZero)
+	<-serveDone
+	if n := atomic.LoadInt32(&calls); n != 0 {
+		t.Errorf("handler called %d time(s), want 0", n)
+	}
+}
+
+// --- delivery queue ---
+
+const queueTestMail = "Subject: hi\r\n\r\nbody\r\n"
+
+// TestDataQueueFullReturns451 fills the delivery queue (no worker drains it)
+// and checks the next DATA gets a retryable 451 instead of a 250.
+func TestDataQueueFullReturns451(t *testing.T) {
+	srv := New(testCfg())
+	s := &session{srv: srv, from: "f@x.com", to: []string{"a@example.com"}}
+	for i := 0; i < deliveryQueueSize; i++ {
+		if err := s.Data(strings.NewReader(queueTestMail)); err != nil {
+			t.Fatalf("Data #%d with room in the queue: %v", i+1, err)
+		}
+	}
+	err := s.Data(strings.NewReader(queueTestMail))
+	var se *gosmtp.SMTPError
+	if !errors.As(err, &se) || se.Code != 451 {
+		t.Fatalf("Data with a full queue = %v, want a 451 SMTPError", err)
+	}
+	if n := len(srv.queue); n != deliveryQueueSize {
+		t.Errorf("queue holds %d mail(s), want %d (the rejected one not queued)", n, deliveryQueueSize)
+	}
+}
+
+// TestDeliveriesCloseDrainsQueue checks that closing the queue lets the workers
+// deliver everything already accepted before they exit.
+func TestDeliveriesCloseDrainsQueue(t *testing.T) {
+	var delivered int32
+	srv := New(testCfg())
+	s := &session{srv: srv, from: "f@x.com", to: []string{"a@example.com"}}
+	for i := 0; i < 5; i++ {
+		if err := s.Data(strings.NewReader(queueTestMail)); err != nil {
+			t.Fatalf("Data: %v", err)
+		}
+	}
+	srv.startWorkers(func(*ParsedMail) { atomic.AddInt32(&delivered, 1) })
+	srv.CloseDeliveries()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !srv.WaitDeliveries(ctx) {
+		t.Fatal("workers did not finish after the queue was closed")
+	}
+	if n := atomic.LoadInt32(&delivered); n != 5 {
+		t.Errorf("delivered %d mail(s), want all 5 queued ones", n)
+	}
+	if err := s.Data(strings.NewReader(queueTestMail)); err == nil {
+		t.Error("Data after CloseDeliveries succeeded, want a 451")
+	}
+}
+
+// TestDeliveriesAbortDropsQueued checks the shutdown escalation: after
+// AbortDeliveries the workers finish the mails they hold and drop the rest.
+func TestDeliveriesAbortDropsQueued(t *testing.T) {
+	const total = deliveryWorkers + 3
+	entered := make(chan struct{}, total)
+	release := make(chan struct{})
+	var delivered int32
+	srv := New(testCfg())
+	srv.startWorkers(func(*ParsedMail) {
+		entered <- struct{}{}
+		<-release
+		atomic.AddInt32(&delivered, 1)
+	})
+	s := &session{srv: srv, from: "f@x.com", to: []string{"a@example.com"}}
+	for i := 0; i < total; i++ {
+		if err := s.Data(strings.NewReader(queueTestMail)); err != nil {
+			t.Fatalf("Data: %v", err)
+		}
+	}
+	for i := 0; i < deliveryWorkers; i++ {
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d of %d workers picked up a mail", i, deliveryWorkers)
+		}
+	}
+
+	srv.AbortDeliveries()
+	srv.CloseDeliveries()
+	close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !srv.WaitDeliveries(ctx) {
+		t.Fatal("workers did not finish after abort + close")
+	}
+	if n := atomic.LoadInt32(&delivered); n != deliveryWorkers {
+		t.Errorf("delivered %d mail(s), want the %d already in progress", n, deliveryWorkers)
+	}
+	if n := srv.DroppedDeliveries(); n != total-deliveryWorkers {
+		t.Errorf("dropped %d mail(s), want the %d still queued", n, total-deliveryWorkers)
+	}
+}
+
+// TestDeliveryWorkerSurvivesHandlerPanic checks a panicking handler does not
+// kill the worker: the next mail is still delivered.
+func TestDeliveryWorkerSurvivesHandlerPanic(t *testing.T) {
+	got := make(chan string, 2)
+	srv := New(testCfg())
+	srv.startWorkers(func(m *ParsedMail) {
+		if m.Subject == "boom" {
+			panic("handler failure")
+		}
+		got <- m.Subject
+	})
+	s := &session{srv: srv, from: "f@x.com", to: []string{"a@example.com"}}
+	// More panics than workers, so at least one worker must survive a panic.
+	for i := 0; i < deliveryWorkers+1; i++ {
+		if err := s.Data(strings.NewReader("Subject: boom\r\n\r\nx\r\n")); err != nil {
+			t.Fatalf("Data: %v", err)
+		}
+	}
+	if err := s.Data(strings.NewReader("Subject: ok\r\n\r\nx\r\n")); err != nil {
+		t.Fatalf("Data: %v", err)
+	}
+	select {
+	case subj := <-got:
+		if subj != "ok" {
+			t.Errorf("delivered subject %q, want ok", subj)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("mail after the panics was never delivered: a panic killed the workers")
+	}
+	srv.CloseDeliveries()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if !srv.WaitDeliveries(ctx) {
+		t.Fatal("workers did not exit")
+	}
+}
+
+// TestStartWorkersAfterCloseStartsNothing covers shutdown running before
+// Serve: no worker may be added after the queue is closed.
+func TestStartWorkersAfterCloseStartsNothing(t *testing.T) {
+	srv := New(testCfg())
+	srv.CloseDeliveries()
+	srv.startWorkers(func(*ParsedMail) {})
+	if srv.workersStarted {
+		t.Fatal("workers started after CloseDeliveries")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !srv.WaitDeliveries(ctx) {
+		t.Fatal("WaitDeliveries blocked with no workers")
+	}
+}
+
+// --- connection caps ---
+
+// TestRealTCPPerIPConnectionCap checks an over-cap connection gets a 421 and
+// is closed, and that the slot is free again once a connection ends.
+func TestRealTCPPerIPConnectionCap(t *testing.T) {
+	cfg := testCfg()
+	cfg.Limits.MaxConnectionsPerIP = 1
+	s := New(cfg)
+	if err := s.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		s.Serve(func(*ParsedMail) {})
+		close(serveDone)
+	}()
+	addr := s.Addr().String()
+
+	readLine := func(c net.Conn) string {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read reply: %v", err)
+		}
+		return line
+	}
+
+	first, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial first: %v", err)
+	}
+	if line := readLine(first); !strings.HasPrefix(line, "220 ") {
+		t.Fatalf("first connection greeting = %q, want 220", line)
+	}
+
+	second, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial second: %v", err)
+	}
+	if line := readLine(second); !strings.HasPrefix(line, "421 4.7.0 ") {
+		t.Fatalf("second connection from the same IP got %q, want a 421 4.7.0", line)
+	}
+	_ = second.Close()
+
+	_ = first.Close()
+	waitOrTimeout(t, 3*time.Second, s.WaitConnectionsZero)
+
+	third, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial third: %v", err)
+	}
+	if line := readLine(third); !strings.HasPrefix(line, "220 ") {
+		t.Fatalf("connection after the slot was freed got %q, want 220", line)
+	}
+	_ = third.Close()
+
+	s.CloseAdmission()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.Shutdown(ctx)
+	s.HardClose()
+	waitOrTimeout(t, 3*time.Second, s.WaitConnectionsZero)
+	<-serveDone
 }
